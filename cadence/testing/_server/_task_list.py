@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from cadence.api.v1.query_pb2 import WorkflowQuery, WorkflowQueryResult
 from cadence.api.v1.tasklist_pb2 import TASK_LIST_TYPE_DECISION, TaskListType
 
 if TYPE_CHECKING:
     from cadence.testing._server._execution import Execution
 
 
-# A scheduled decision or activity as (run, id of its scheduled event).
-Task = tuple["Execution", int]
+@dataclass
+class PendingQuery:
+    """A query from QueryWorkflow"""
+
+    id: int
+    execution: Execution
+    query: WorkflowQuery
+    # Done once answered, or once the caller gives up, which makes it stale.
+    future: asyncio.Future[WorkflowQueryResult]
+    # Set once a poller receives the query task.
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+# A scheduled decision or activity as (run, id of its scheduled event), or a query.
+Task = tuple["Execution", int] | PendingQuery
 
 
 class TaskList:
@@ -47,6 +63,8 @@ class TaskList:
             self._tasks.popleft()
 
     def _live(self, task: Task) -> bool:
+        if isinstance(task, PendingQuery):
+            return not task.future.done()
         ex, scheduled_event_id = task
         if self.type == TASK_LIST_TYPE_DECISION:
             return ex.is_decision_scheduled(scheduled_event_id)

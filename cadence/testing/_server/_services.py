@@ -24,6 +24,13 @@ from cadence.api.v1.history_pb2 import (
     History,
     WorkflowExecutionStartedEventAttributes,
 )
+from cadence.api.v1.query_pb2 import (
+    QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY,
+    QUERY_REJECT_CONDITION_NOT_OPEN,
+    QUERY_RESULT_TYPE_ANSWERED,
+    QueryRejected,
+)
+from cadence.api.v1.workflow_pb2 import WORKFLOW_EXECUTION_CLOSE_STATUS_COMPLETED
 from cadence.testing._server import _errors
 from cadence.testing._server._backend import Backend
 from cadence.testing._server._execution import (
@@ -175,6 +182,26 @@ class WorkflowService(service_workflow_pb2_grpc.WorkflowAPIServicer):
         ex = _get_run(self._backend, request.domain, request.workflow_execution)
         return ex.describe()
 
+    async def QueryWorkflow(
+        self, request: workflow_api.QueryWorkflowRequest, context: Any
+    ) -> workflow_api.QueryWorkflowResponse:
+        ex = _get_run(self._backend, request.domain, request.workflow_execution)
+        if ex.closed and (
+            request.query_reject_condition == QUERY_REJECT_CONDITION_NOT_OPEN
+            or (
+                request.query_reject_condition
+                == QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY
+                and ex.info.close_status != WORKFLOW_EXECUTION_CLOSE_STATUS_COMPLETED
+            )
+        ):
+            return workflow_api.QueryWorkflowResponse(
+                query_rejected=QueryRejected(close_status=ex.info.close_status)
+            )
+        result = await self._backend.query(ex, request.query)
+        if result.result_type != QUERY_RESULT_TYPE_ANSWERED:
+            raise _errors.query_failed(result.error_message)
+        return workflow_api.QueryWorkflowResponse(query_result=result.answer)
+
     async def GetWorkflowExecutionHistory(
         self, request: workflow_api.GetWorkflowExecutionHistoryRequest, context: Any
     ) -> workflow_api.GetWorkflowExecutionHistoryResponse:
@@ -268,6 +295,13 @@ class WorkerService(service_worker_pb2_grpc.WorkerAPIServicer):
             token, request.cause, request.details.data, request.identity
         )
         return worker_api.RespondDecisionTaskFailedResponse()
+
+    async def RespondQueryTaskCompleted(
+        self, request: worker_api.RespondQueryTaskCompletedRequest, context: Any
+    ) -> worker_api.RespondQueryTaskCompletedResponse:
+        token = _token(request.task_token, "query")
+        self._backend.complete_query(token.get("query_id", -1), request.result)
+        return worker_api.RespondQueryTaskCompletedResponse()
 
     async def ResetStickyTaskList(
         self, request: worker_api.ResetStickyTaskListRequest, context: Any

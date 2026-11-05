@@ -7,7 +7,7 @@ def pytest_addoption(parser):
     parser.addoption(
         ENABLE_INTEGRATION_TESTS,
         action="store_true",
-        help="enables running integration tests, which rely on docker and docker-compose",
+        help="runs the integration tests against a Cadence server in docker-compose instead of the in-memory cadence.testing.TestServer",
     )
     parser.addoption(
         KEEP_CADENCE_ALIVE,

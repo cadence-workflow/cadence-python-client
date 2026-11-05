@@ -15,7 +15,15 @@ from cadence.workflow import (
     WorkflowContext,
     WorkflowInterceptor,
 )
-from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
+from tests.integration_tests.helper import (
+    CadenceHelper,
+    DOMAIN_NAME,
+    requires_cadence_server,
+)
+
+pytestmark = requires_cadence_server(
+    "TestServer doesn't support child workflows or continue-as-new yet"
+)
 
 registry = Registry()
 

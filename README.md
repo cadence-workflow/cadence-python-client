@@ -93,7 +93,8 @@ make type-check
 make test
 ```
 
-Run integration tests with Docker:
+`make test` also runs the integration tests against the in-memory
+`cadence.testing.TestServer`. Run them against a real Cadence server in Docker:
 
 ```bash
 make integration-test

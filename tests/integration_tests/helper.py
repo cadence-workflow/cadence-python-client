@@ -2,6 +2,8 @@ from contextlib import asynccontextmanager
 import pathlib
 from typing import AsyncGenerator, Unpack, cast
 
+import pytest
+
 from google.protobuf.proto_json import serialize, parse
 from msgspec import json
 from cadence import Registry
@@ -10,6 +12,14 @@ from cadence.client import ClientOptions, Client
 from cadence.worker import WorkerOptions, Worker
 
 DOMAIN_NAME = "test-domain"
+
+
+def requires_cadence_server(reason: str) -> pytest.MarkDecorator:
+    """Skip unless the tests run against the docker Cadence server."""
+    return pytest.mark.skipif(
+        "not config.getoption('--integration-tests')",
+        reason=f"needs a real Cadence server: {reason}",
+    )
 
 
 class CadenceHelper:

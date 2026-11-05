@@ -1,3 +1,4 @@
+import functools
 from contextvars import ContextVar
 from datetime import timedelta
 
@@ -13,7 +14,15 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryResponse,
 )
 from cadence.worker import Worker
-from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
+from tests.integration_tests.helper import (
+    CadenceHelper,
+    DOMAIN_NAME,
+    requires_cadence_server,
+)
+
+pytestmark = requires_cadence_server(
+    "TestServer doesn't support child workflows or continue-as-new yet"
+)
 
 REQUEST_CONTEXT: ContextVar[str] = ContextVar("integration_request_context")
 REQUEST_CONTEXT_PROPAGATOR = ContextVarPropagator(
@@ -66,7 +75,9 @@ async def test_context_propagates_through_activity_and_continue_as_new(
     helper: CadenceHelper,
 ) -> None:
     propagation_helper = CadenceHelper(
-        {**helper.options, "context_propagators": (REQUEST_CONTEXT_PROPAGATOR,)},
+        functools.partial(
+            helper.client, context_propagators=(REQUEST_CONTEXT_PROPAGATOR,)
+        ),
         helper.test_name,
         helper.fspath,
     )

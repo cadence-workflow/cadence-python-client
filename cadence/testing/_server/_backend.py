@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import itertools
+import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TypeVar
 
@@ -65,13 +67,15 @@ POLLER_GRACE_SECONDS = 2.0
 
 _T = TypeVar("_T")
 
+logger = logging.getLogger(__name__)
+
 
 class Backend:
     def __init__(self, start_time: datetime) -> None:
         # Replaced on every wake, so each waiter sees the next change.
         self._changed = asyncio.Event()
         # Time only skips while something has unlocked it, such as long
-        # polling for a workflow result
+        # polling for a workflow result or TestServer.sleep
         self._unlockers = 0
         self.clock = Clock(start_time, on_new_timer=self._wake)
         # Task, query, run, domain and request ids all come from one counter.
@@ -87,6 +91,9 @@ class Backend:
         self._decision_in_flight: Execution | PendingQuery | None = None
         # We never skip time while activities are running.
         self._running_activities = 0
+        # Async callbacks from call_at that haven't finished. Time doesn't skip
+        # while any are running.
+        self._callback_tasks: set[asyncio.Future[None]] = set()
 
         self._task: asyncio.Task[None] | None = None
         self.clock.set_running(True)
@@ -101,6 +108,11 @@ class Backend:
 
     async def stop(self) -> None:
         self.clock.cancel_wall_timers()
+        callbacks = list(self._callback_tasks)
+        for task in callbacks:
+            task.cancel()
+        if callbacks:
+            await asyncio.wait(callbacks)
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -267,6 +279,50 @@ class Backend:
         finally:
             self._unlockers -= 1
             self._wake()
+
+    def call_at(
+        self, when: datetime, callback: Callable[[], Awaitable[None] | None]
+    ) -> None:
+        """Run ``callback`` at ``when``, staying busy until an awaitable it
+        returns completes."""
+
+        def fire() -> None:
+            result = callback()
+            if inspect.isawaitable(result):
+                # Added before the scheduler's busy check that follows this
+                # timer, so time can't skip ahead of the callback.
+                task = asyncio.ensure_future(result)
+                self._callback_tasks.add(task)
+                task.add_done_callback(self._callback_done)
+
+        self.clock.call_at(when, fire)
+
+    def _callback_done(self, task: asyncio.Future[None]) -> None:
+        self._callback_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Test server callback failed", exc_info=error)
+        self._wake()
+
+    async def sleep(self, duration: timedelta) -> None:
+        """Wait until virtual time advances by ``duration``, unlocking time skipping."""
+        woken = asyncio.Event()
+
+        def wake_up() -> None:
+            # Lock again before the scheduler's next pass, which runs before
+            # this coroutine resumes and could otherwise skip past the deadline.
+            self._unlockers -= 1
+            woken.set()
+
+        timer = self.clock.call_at(self.now() + duration, wake_up)
+        self._unlockers += 1
+        self._wake()
+        try:
+            await woken.wait()
+        finally:
+            if not woken.is_set():
+                timer.cancel()
+                self._unlockers -= 1
+                self._wake()
 
     # ------------------------------------------------------------------
     # Task dispatching
@@ -443,6 +499,7 @@ class Backend:
             busy = (
                 self._running_activities > 0
                 or self._decision_in_flight is not None
+                or bool(self._callback_tasks)
                 or poller_deadline > time.monotonic()
             )
             if self._unlockers > 0 and not busy:

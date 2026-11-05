@@ -8,17 +8,19 @@ from collections import deque
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
+from cadence.api.v1.tasklist_pb2 import TASK_LIST_TYPE_DECISION, TaskListType
 
 if TYPE_CHECKING:
     from cadence.testing._server._execution import Execution
 
 
-# A scheduled decision as (run, id of its scheduled event).
+# A scheduled decision or activity as (run, id of its scheduled event).
 Task = tuple["Execution", int]
 
 
 class TaskList:
-    def __init__(self) -> None:
+    def __init__(self, type: TaskListType) -> None:
+        self.type = type
         # Tasks in the order they were added. Entries go stale when the task
         # stops waiting, and pop() and empty() drop them.
         self._tasks: deque[Task] = deque()
@@ -46,7 +48,9 @@ class TaskList:
 
     def _live(self, task: Task) -> bool:
         ex, scheduled_event_id = task
-        return ex.is_decision_scheduled(scheduled_event_id)
+        if self.type == TASK_LIST_TYPE_DECISION:
+            return ex.is_decision_scheduled(scheduled_event_id)
+        return ex.scheduled_activity(scheduled_event_id) is not None
 
     def last_poller_seen(self) -> float:
         return time.monotonic() if self._pollers else self._last_poll_end

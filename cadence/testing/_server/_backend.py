@@ -6,13 +6,14 @@ Time model (see ``cadence.testing.TestServer`` for the user-facing summary):
   wall-clock rate. It unlocks while a client waits for a workflow to close
   (a close-event history long poll).
 * While unlocked, time jumps to the next timer whenever the server is idle: no
-  decision outstanding. Work on a task list nobody polls doesn't count, so it
-  can't freeze time forever.
-* While unlocked, virtual time only moves by jumping to timers, so it is frozen
-  while decisions run, which keeps event timestamps reproducible.
+  decision outstanding and no activity scheduled or running. Work on a
+  task list nobody polls doesn't count, so it can't freeze time forever.
+* While unlocked, virtual time advances at wall-clock rate only when an activity
+  is running. It is frozen while decisions run, which keeps event timestamps
+  reproducible.
 
 Decision tasks are dispatched one at a time across the whole server,
-in the order they were scheduled.
+in the order they were scheduled. Activity tasks are dispatched in parallel.
 
 Each task list queues its scheduled tasks as (run, scheduled event id), in
 arrival order. An entry is checked when it reaches the head, so tasks that
@@ -31,14 +32,22 @@ from datetime import datetime
 from typing import TypeVar
 
 from cadence.api.v1 import domain_pb2, workflow_pb2
-from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
+from cadence.api.v1.tasklist_pb2 import (
+    TASK_LIST_TYPE_ACTIVITY,
+    TASK_LIST_TYPE_DECISION,
+    TaskListType,
+)
+from cadence.api.v1.service_worker_pb2 import (
+    PollForActivityTaskResponse,
+    PollForDecisionTaskResponse,
+)
 from cadence.api.v1.history_pb2 import (
     WorkflowExecutionSignaledEventAttributes,
     WorkflowExecutionStartedEventAttributes,
 )
 from cadence.testing._server import _errors
 from cadence.testing._server._clock import Clock
-from cadence.testing._server._execution import Execution
+from cadence.testing._server._execution import Execution, PendingActivity
 from cadence.testing._server._task_list import TaskList
 
 # How long (wall clock) queued work keeps the server busy after its task list
@@ -64,10 +73,12 @@ class Backend:
         # Every run of each workflow, oldest first, so the current run is last.
         self._workflows: dict[tuple[str, str], list[Execution]] = {}
 
-        # Keyed by (domain, task list name).
-        self._task_lists: dict[tuple[str, str], TaskList] = {}
+        # Keyed by (domain, task list name, type).
+        self._task_lists: dict[tuple[str, str, TaskListType], TaskList] = {}
         # The one decision task handed out server-wide.
         self._decision_in_flight: Execution | None = None
+        # We never skip time while activities are running.
+        self._running_activities = 0
 
         self._task: asyncio.Task[None] | None = None
         self.clock.set_running(True)
@@ -223,21 +234,40 @@ class Backend:
     # Task dispatching
     # ------------------------------------------------------------------
 
-    def _get_task_list(self, domain: str, name: str) -> TaskList:
-        key = (domain, name)
+    def _get_task_list(self, domain: str, name: str, type: TaskListType) -> TaskList:
+        key = (domain, name, type)
         tl = self._task_lists.get(key)
         if tl is None:
-            tl = self._task_lists[key] = TaskList()
+            tl = self._task_lists[key] = TaskList(type)
         return tl
 
     def on_decision_scheduled(self, ex: Execution, scheduled_event_id: int) -> None:
-        tl = self._get_task_list(ex.domain, ex.task_list)
+        tl = self._get_task_list(ex.domain, ex.task_list, TASK_LIST_TYPE_DECISION)
         tl.add_task((ex, scheduled_event_id))
         self._wake()
 
     def on_decision_finished(self, ex: Execution) -> None:
         if self._decision_in_flight is ex:
             self._decision_in_flight = None
+        self._wake()
+
+    def on_activity_scheduled(self, ex: Execution, activity: PendingActivity) -> None:
+        tl = self._get_task_list(
+            ex.domain, activity.attrs.task_list.name, TASK_LIST_TYPE_ACTIVITY
+        )
+        tl.add_task((ex, activity.scheduled.event_id))
+        self._wake()
+
+    def on_activity_started(self) -> None:
+        self._running_activities += 1
+        self._wake()
+
+    def on_activity_stopped(self) -> None:
+        self._running_activities -= 1
+        self._wake()
+
+    def on_run_closed(self) -> None:
+        # scheduled tasks in the TaskList may now be invalid
         self._wake()
 
     # ------------------------------------------------------------------
@@ -260,7 +290,7 @@ class Backend:
         self, domain: str, task_list: str, identity: str, timeout: float
     ) -> PollForDecisionTaskResponse:
         self.domain(domain)
-        tl = self._get_task_list(domain, task_list)
+        tl = self._get_task_list(domain, task_list, TASK_LIST_TYPE_DECISION)
 
         def take() -> PollForDecisionTaskResponse | None:
             # Only one decision task is out server-wide.
@@ -271,6 +301,22 @@ class Backend:
             return ex.start_decision(identity, request_id=self.new_run_id())
 
         return await self._long_poll(tl, timeout, take) or PollForDecisionTaskResponse()
+
+    async def poll_activity(
+        self, domain: str, task_list: str, identity: str, timeout: float
+    ) -> PollForActivityTaskResponse:
+        self.domain(domain)
+        tl = self._get_task_list(domain, task_list, TASK_LIST_TYPE_ACTIVITY)
+
+        def take() -> PollForActivityTaskResponse | None:
+            if (task := tl.pop()) is None:
+                return None
+            ex, scheduled_event_id = task
+            activity = ex.scheduled_activity(scheduled_event_id)
+            assert activity is not None
+            return ex.start_activity(activity, identity)
+
+        return await self._long_poll(tl, timeout, take) or PollForActivityTaskResponse()
 
     # ------------------------------------------------------------------
     # Time skipping
@@ -306,11 +352,12 @@ class Backend:
         while True:
             changed = self._changed
             self.clock.fire_due_timers()
-            self.clock.set_running(self._unlockers == 0)
+            self.clock.set_running(self._unlockers == 0 or self._running_activities > 0)
             poller_deadline = self._poller_progress_deadline()
             # Can't skip time during these as something is actually running
             busy = (
-                self._decision_in_flight is not None
+                self._running_activities > 0
+                or self._decision_in_flight is not None
                 or poller_deadline > time.monotonic()
             )
             if self._unlockers > 0 and not busy:

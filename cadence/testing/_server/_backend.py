@@ -28,7 +28,7 @@ import itertools
 import time
 import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TypeVar
 
 from cadence.api.v1 import domain_pb2, workflow_pb2
@@ -42,12 +42,17 @@ from cadence.api.v1.service_worker_pb2 import (
     PollForDecisionTaskResponse,
 )
 from cadence.api.v1.history_pb2 import (
+    HistoryEvent,
     WorkflowExecutionSignaledEventAttributes,
     WorkflowExecutionStartedEventAttributes,
 )
 from cadence.testing._server import _errors
 from cadence.testing._server._clock import Clock
-from cadence.testing._server._execution import Execution, PendingActivity
+from cadence.testing._server._execution import (
+    Execution,
+    PendingActivity,
+    PendingChild,
+)
 from cadence.testing._server._task_list import TaskList
 
 # How long (wall clock) queued work keeps the server busy after its task list
@@ -214,10 +219,40 @@ class Backend:
         attrs: WorkflowExecutionStartedEventAttributes,
         signal: WorkflowExecutionSignaledEventAttributes | None = None,
     ) -> Execution:
+        expiration_interval = attrs.retry_policy.expiration_interval.ToTimedelta()
+        if (
+            attrs.HasField("retry_policy")
+            and not attrs.HasField("expiration_time")
+            and expiration_interval > timedelta(0)
+        ):
+            attrs.expiration_time.FromDatetime(self.now() + expiration_interval)
         ex = Execution(self, domain, workflow_id, run_id, attrs)
         self._workflows.setdefault((domain, workflow_id), []).append(ex)
         ex.start(signal)
         return ex
+
+    def apply_parent_close_policy(self, child: PendingChild) -> None:
+        info = child.info
+        target = self.find_run(info.domain, info.workflow_execution.workflow_id)
+        if target is None or target.closed:
+            return
+        if info.parent_close_policy == workflow_pb2.PARENT_CLOSE_POLICY_TERMINATE:
+            target.terminate("by parent close policy", None, "")
+        elif (
+            info.parent_close_policy == workflow_pb2.PARENT_CLOSE_POLICY_REQUEST_CANCEL
+        ):
+            target.request_cancel("", "")
+
+    def notify_parent(
+        self, parent: workflow_pb2.ParentExecutionInfo, close_event: HistoryEvent
+    ) -> None:
+        ex = self.find_run(
+            parent.domain_name,
+            parent.workflow_execution.workflow_id,
+            parent.workflow_execution.run_id,
+        )
+        if ex is not None:
+            ex.child_closed(parent.initiated_id, close_event)
 
     async def wait_for_close(self, ex: Execution) -> None:
         """Wait for ``ex`` to close. Time skipping is unlocked meanwhile."""

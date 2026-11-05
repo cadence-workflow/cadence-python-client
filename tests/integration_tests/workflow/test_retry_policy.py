@@ -74,7 +74,6 @@ class NoRetryActivityWorkflow:
         ).execute()
 
 
-@requires_cadence_server("TestServer doesn't support activities yet")
 async def test_activity_retries_until_success(helper: CadenceHelper):
     """With max_attempts=5 and an activity that succeeds on attempt 2, the workflow
     should complete and return 2, proving the server honored the retry policy."""
@@ -104,7 +103,6 @@ async def test_activity_retries_until_success(helper: CadenceHelper):
         )
 
 
-@requires_cadence_server("TestServer doesn't support activities yet")
 async def test_non_retryable_error_skips_retries(helper: CadenceHelper):
     """An error whose class name is listed in ``non_retryable_error_reasons`` should
     fail the activity after a single attempt even though max_attempts=5.

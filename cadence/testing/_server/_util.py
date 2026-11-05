@@ -1,14 +1,16 @@
-"""Task tokens and protobuf helpers."""
+"""Task tokens, protobuf helpers and retry backoff."""
 
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.message import Message
+from google.protobuf.timestamp_pb2 import Timestamp
 
+from cadence.api.v1.common_pb2 import RetryPolicy
 from cadence.testing._server import _errors
 
 
@@ -42,3 +44,43 @@ def copy_set_fields(dst: Message, src: Message, *names: str) -> None:
     for name in names:
         if src.HasField(name):
             getattr(dst, name).CopyFrom(getattr(src, name))
+
+
+def next_retry_backoff(
+    policy: RetryPolicy | None,
+    attempt: int,
+    reason: str,
+    now: datetime,
+    expiration_time: Timestamp | None,
+) -> timedelta | None:
+    """Backoff before the next attempt, or None when the policy says stop.
+
+    ``attempt`` is the zero-based attempt that just failed. ``maximum_attempts``
+    counts the first attempt, as it does in Cadence.
+    """
+    if policy is None:
+        return None
+    initial = duration(policy.initial_interval)
+    if initial <= timedelta(0):
+        return None
+    if policy.maximum_attempts <= 0 and expiration_time is None:
+        # Cadence won't retry without some limit.
+        return None
+    if policy.maximum_attempts > 0 and attempt + 1 >= policy.maximum_attempts:
+        return None
+    if reason in policy.non_retryable_error_reasons:
+        return None
+    coefficient = policy.backoff_coefficient or 2.0
+    # Float seconds, so a large attempt can't overflow timedelta before the cap.
+    seconds = initial.total_seconds() * coefficient**attempt
+    maximum = duration(policy.maximum_interval)
+    if maximum > timedelta(0):
+        seconds = min(seconds, maximum.total_seconds())
+    if seconds > timedelta.max.total_seconds():
+        return None
+    backoff = timedelta(seconds=seconds)
+    if expiration_time is not None and now + backoff > expiration_time.ToDatetime(
+        tzinfo=timezone.utc
+    ):
+        return None
+    return backoff

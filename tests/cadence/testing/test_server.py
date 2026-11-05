@@ -271,6 +271,45 @@ async def test_time_is_locked_until_the_test_waits(client: Client):
     assert await _result(client, execution, list) == ["signal", "timer"]
 
 
+async def test_sleep_advances_virtual_time(server: TestServer, client: Client):
+    execution = await _start(client, "SleepWorkflow", timedelta(days=1))
+
+    await server.sleep(timedelta(hours=23))
+    assert not _events(await _history(client, execution), "timer_fired")
+
+    await server.sleep(timedelta(hours=2))
+    assert _events(await _history(client, execution), "workflow_execution_completed")
+
+
+async def test_async_callback_signals_before_later_timers(
+    server: TestServer, client: Client
+):
+    execution = await _start(client, "SignalOrTimerWorkflow")
+
+    server.call_at(
+        server.now() + timedelta(minutes=30),
+        lambda: _poke(client, execution),
+    )
+
+    assert await _result(client, execution, list) == ["signal", "timer"]
+
+
+async def test_callback_runs_at_its_virtual_time(server: TestServer):
+    seen: list[datetime] = []
+    server.call_at(START + timedelta(hours=2), lambda: seen.append(server.now()))
+
+    await server.sleep(timedelta(hours=3))
+
+    assert seen == [START + timedelta(hours=2)]
+    # Time skipping is locked again, so the clock runs at wall-clock rate.
+    assert server.now() - (START + timedelta(hours=3)) < timedelta(seconds=1)
+
+
+async def test_callback_time_must_be_timezone_aware(server: TestServer):
+    with pytest.raises(ValueError, match="timezone-aware"):
+        server.call_at(datetime(2025, 1, 1, 2), lambda: None)
+
+
 async def test_parallel_activities_advance_time_by_the_longest(client: Client):
     execution = await _start(client, "ParallelActivitiesWorkflow")
 

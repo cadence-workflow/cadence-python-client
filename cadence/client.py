@@ -205,8 +205,12 @@ _DEFAULT_OPTIONS: ClientOptions = {
 
 class Client:
     def __init__(self, **kwargs: Unpack[ClientOptions]) -> None:
-        self._options = _validate_and_copy_defaults(ClientOptions(**kwargs))
-        self._channel = _create_channel(self._options)
+        options = _validate_and_copy_defaults(ClientOptions(**kwargs))
+        self._init(options, _create_channel(options))
+
+    def _init(self, options: ClientOptions, channel: Channel) -> None:
+        self._options = options
+        self._channel = channel
         self._worker_stub = WorkerAPIStub(self._channel)
         self._domain_stub = DomainAPIStub(self._channel)
         self._workflow_stub = WorkflowAPIStub(self._channel)
@@ -907,8 +911,10 @@ def _validate_and_default_start_workflow_action(
         start.task_start_to_close_timeout.nanos = 0
 
 
-def _validate_and_copy_defaults(options: ClientOptions) -> ClientOptions:
-    if "target" not in options:
+def _validate_and_copy_defaults(
+    options: ClientOptions, require_target: bool = True
+) -> ClientOptions:
+    if require_target and "target" not in options:
         raise ValueError("target must be specified")
 
     if "domain" not in options:
@@ -926,7 +932,7 @@ def _validate_and_copy_defaults(options: ClientOptions) -> ClientOptions:
     return options
 
 
-def _create_channel(options: ClientOptions) -> Channel:
+def _interceptors(options: ClientOptions) -> list[Any]:
     interceptors: list[Any] = list(options["interceptors"])
     interceptors.append(
         YarpcMetadataInterceptor(options["service_name"], options["caller_name"])
@@ -934,7 +940,11 @@ def _create_channel(options: ClientOptions) -> Channel:
     interceptors.append(RetryInterceptor())
     interceptors.append(MetricsInterceptor(options["metrics_emitter"]))
     interceptors.append(CadenceErrorInterceptor())
+    return interceptors
 
+
+def _create_channel(options: ClientOptions) -> Channel:
+    interceptors = _interceptors(options)
     channel_arguments = options.get("channel_arguments") or {}
     grpc_channel_options: Sequence[tuple[str, Any]] = tuple(channel_arguments.items())
 
@@ -953,3 +963,17 @@ def _create_channel(options: ClientOptions) -> Channel:
             compression=options["compression"],
             interceptors=interceptors,
         )
+
+
+def _client_with_channel(
+    channel_factory: Callable[[Sequence[ClientInterceptor]], Channel],
+    **kwargs: Unpack[ClientOptions],
+) -> Client:
+    """A client on a channel from ``channel_factory`` instead of dialing ``target``.
+
+    For in-process servers in cadence.testing; not part of the public API.
+    """
+    options = _validate_and_copy_defaults(ClientOptions(**kwargs), require_target=False)
+    client = Client.__new__(Client)
+    client._init(options, channel_factory(_interceptors(options)))
+    return client

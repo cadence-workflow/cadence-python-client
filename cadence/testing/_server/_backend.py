@@ -1,0 +1,323 @@
+"""Store, task dispatch and virtual time for the in-memory test server.
+
+Time model (see ``cadence.testing.TestServer`` for the user-facing summary):
+
+* Time skipping is locked by default, and virtual time then advances at
+  wall-clock rate. It unlocks while a client waits for a workflow to close
+  (a close-event history long poll).
+* While unlocked, time jumps to the next timer whenever the server is idle: no
+  decision outstanding. Work on a task list nobody polls doesn't count, so it
+  can't freeze time forever.
+* While unlocked, virtual time only moves by jumping to timers, so it is frozen
+  while decisions run, which keeps event timestamps reproducible.
+
+Decision tasks are dispatched one at a time across the whole server,
+in the order they were scheduled.
+
+Each task list queues its scheduled tasks as (run, scheduled event id), in
+arrival order. An entry is checked when it reaches the head, so tasks that
+stopped waiting are dropped there.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import time
+import uuid
+from collections.abc import Callable
+from datetime import datetime
+from typing import TypeVar
+
+from cadence.api.v1 import domain_pb2, workflow_pb2
+from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
+from cadence.api.v1.history_pb2 import (
+    WorkflowExecutionSignaledEventAttributes,
+    WorkflowExecutionStartedEventAttributes,
+)
+from cadence.testing._server import _errors
+from cadence.testing._server._clock import Clock
+from cadence.testing._server._execution import Execution
+from cadence.testing._server._task_list import TaskList
+
+# How long (wall clock) queued work keeps the server busy after its task list
+# last saw a poller, so time doesn't skip past work a worker is about to pick
+# up. A new task list counts as having just seen one.
+POLLER_GRACE_SECONDS = 2.0
+
+_T = TypeVar("_T")
+
+
+class Backend:
+    def __init__(self, start_time: datetime) -> None:
+        # Replaced on every wake, so each waiter sees the next change.
+        self._changed = asyncio.Event()
+        # Time only skips while something has unlocked it, such as long
+        # polling for a workflow result
+        self._unlockers = 0
+        self.clock = Clock(start_time, on_new_timer=self._wake)
+        # Task, run, domain and request ids all come from one counter.
+        self._ids = itertools.count(1)
+
+        self._domains: dict[str, domain_pb2.Domain] = {}
+        # Every run of each workflow, oldest first, so the current run is last.
+        self._workflows: dict[tuple[str, str], list[Execution]] = {}
+
+        # Keyed by (domain, task list name).
+        self._task_lists: dict[tuple[str, str], TaskList] = {}
+        # The one decision task handed out server-wide.
+        self._decision_in_flight: Execution | None = None
+
+        self._task: asyncio.Task[None] | None = None
+        self.clock.set_running(True)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def stop(self) -> None:
+        self.clock.cancel_wall_timers()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+    # ------------------------------------------------------------------
+    # Helpers used by Execution
+    # ------------------------------------------------------------------
+
+    def now(self) -> datetime:
+        return self.clock.now()
+
+    def next_task_id(self) -> int:
+        return next(self._ids)
+
+    def new_run_id(self) -> str:
+        return str(uuid.UUID(int=next(self._ids), version=4))
+
+    def _wake(self) -> None:
+        """Make pollers and the scheduler re-check pending work and idleness."""
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    # ------------------------------------------------------------------
+    # Store
+    # ------------------------------------------------------------------
+
+    def domain(self, name: str) -> domain_pb2.Domain:
+        if not name:
+            raise _errors.bad_request("domain is not set")
+        if name not in self._domains:
+            self._domains[name] = domain_pb2.Domain(
+                id=self.new_run_id(),
+                name=name,
+                status=domain_pb2.DOMAIN_STATUS_REGISTERED,
+            )
+        return self._domains[name]
+
+    def describe_domain(self, name: str) -> domain_pb2.Domain:
+        """Domains are created on first use, but describing doesn't create one."""
+        domain = self._domains.get(name)
+        if domain is None:
+            raise _errors.entity_not_exists(f"domain not found: {name}")
+        return domain
+
+    def register_domain(self, name: str, description: str, owner_email: str) -> None:
+        if name in self._domains:
+            raise _errors.domain_already_exists(name)
+        d = self.domain(name)
+        d.description = description
+        d.owner_email = owner_email
+
+    def find_run(
+        self, domain: str, workflow_id: str, run_id: str = ""
+    ) -> Execution | None:
+        """The given run, or the current one when ``run_id`` is empty."""
+        runs = self._workflows.get((domain, workflow_id))
+        if not runs:
+            return None
+        if not run_id:
+            return runs[-1]
+        return next((ex for ex in reversed(runs) if ex.run_id == run_id), None)
+
+    def get_run(self, domain: str, workflow_id: str, run_id: str = "") -> Execution:
+        ex = self.find_run(domain, workflow_id, run_id)
+        if ex is None:
+            raise _errors.entity_not_exists(
+                f"workflow execution not found: {workflow_id}/{run_id}"
+            )
+        return ex
+
+    def start_workflow(
+        self,
+        domain: str,
+        workflow_id: str,
+        attrs: WorkflowExecutionStartedEventAttributes,
+        reuse_policy: int,
+        signal: WorkflowExecutionSignaledEventAttributes | None = None,
+    ) -> Execution:
+        """Start a run, or return the existing one for a repeated request id."""
+        self.domain(domain)
+        current = self.find_run(domain, workflow_id)
+        if current is not None:
+            request_id = attrs.request_id
+            if request_id and current.attrs.request_id == request_id:
+                return current
+            if not current.closed:
+                if (
+                    reuse_policy
+                    != workflow_pb2.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING
+                ):
+                    raise _errors.already_started(
+                        current.attrs.request_id, current.run_id
+                    )
+                current.terminate(
+                    "terminated by a new start (TERMINATE_IF_RUNNING)",
+                    None,
+                    attrs.identity,
+                )
+            elif reuse_policy == workflow_pb2.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE:
+                raise _errors.already_started(current.attrs.request_id, current.run_id)
+            elif reuse_policy in (
+                workflow_pb2.WORKFLOW_ID_REUSE_POLICY_INVALID,
+                workflow_pb2.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+            ) and current.info.close_status in (
+                workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_COMPLETED,
+                workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_CONTINUED_AS_NEW,
+            ):
+                raise _errors.already_started(current.attrs.request_id, current.run_id)
+        run_id = self.new_run_id()
+        return self.start_run(domain, workflow_id, run_id, attrs, signal)
+
+    def start_run(
+        self,
+        domain: str,
+        workflow_id: str,
+        run_id: str,
+        attrs: WorkflowExecutionStartedEventAttributes,
+        signal: WorkflowExecutionSignaledEventAttributes | None = None,
+    ) -> Execution:
+        ex = Execution(self, domain, workflow_id, run_id, attrs)
+        self._workflows.setdefault((domain, workflow_id), []).append(ex)
+        ex.start(signal)
+        return ex
+
+    async def wait_for_close(self, ex: Execution) -> None:
+        """Wait for ``ex`` to close. Time skipping is unlocked meanwhile."""
+        self._unlockers += 1
+        self._wake()
+        try:
+            while not ex.closed:
+                await ex.wait_for_history_change()
+        finally:
+            self._unlockers -= 1
+            self._wake()
+
+    # ------------------------------------------------------------------
+    # Task dispatching
+    # ------------------------------------------------------------------
+
+    def _get_task_list(self, domain: str, name: str) -> TaskList:
+        key = (domain, name)
+        tl = self._task_lists.get(key)
+        if tl is None:
+            tl = self._task_lists[key] = TaskList()
+        return tl
+
+    def on_decision_scheduled(self, ex: Execution, scheduled_event_id: int) -> None:
+        tl = self._get_task_list(ex.domain, ex.task_list)
+        tl.add_task((ex, scheduled_event_id))
+        self._wake()
+
+    def on_decision_finished(self, ex: Execution) -> None:
+        if self._decision_in_flight is ex:
+            self._decision_in_flight = None
+        self._wake()
+
+    # ------------------------------------------------------------------
+    # Polling
+    # ------------------------------------------------------------------
+
+    async def _long_poll(
+        self, tl: TaskList, timeout: float, take: Callable[[], _T | None]
+    ) -> _T | None:
+        """Wait until ``take`` starts a task or the long poll expires."""
+        with tl.polling():
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(timeout):
+                    while (task := take()) is None:
+                        await self._changed.wait()
+                    return task
+        return None
+
+    async def poll_decision(
+        self, domain: str, task_list: str, identity: str, timeout: float
+    ) -> PollForDecisionTaskResponse:
+        self.domain(domain)
+        tl = self._get_task_list(domain, task_list)
+
+        def take() -> PollForDecisionTaskResponse | None:
+            # Only one decision task is out server-wide.
+            if self._decision_in_flight is not None or (task := tl.pop()) is None:
+                return None
+            ex = task[0]
+            self._decision_in_flight = ex
+            return ex.start_decision(identity, request_id=self.new_run_id())
+
+        return await self._long_poll(tl, timeout, take) or PollForDecisionTaskResponse()
+
+    # ------------------------------------------------------------------
+    # Time skipping
+    # ------------------------------------------------------------------
+
+    def _poller_progress_deadline(self) -> float:
+        """Monotonic time until which work queued for a poller keeps the server busy.
+
+        When we have tasks queued we need to wait for pollers to pick them up. If
+        we start time skipping then we'd skip to their timeout.
+
+        If we haven't seen a poller then we allow time skipping so that the tasks
+        quickly time out.
+        """
+        until = float("-inf")
+        for tl in self._task_lists.values():
+            if not tl.empty():
+                until = max(until, tl.last_poller_seen())
+        return until + POLLER_GRACE_SECONDS
+
+    def _next_wake_delay(self, poller_deadline: float) -> float | None:
+        delay: float | None = None
+        fire_at = self.clock.next_timer_at()
+        if fire_at is not None and self.clock.running:
+            delay = max(0.0, (fire_at - self.now()).total_seconds())
+        # Re-check when queued work stops keeping the server busy.
+        busy = poller_deadline - time.monotonic()
+        if busy > 0 and (delay is None or busy < delay):
+            delay = busy
+        return delay
+
+    async def _run(self) -> None:
+        while True:
+            changed = self._changed
+            self.clock.fire_due_timers()
+            self.clock.set_running(self._unlockers == 0)
+            poller_deadline = self._poller_progress_deadline()
+            # Can't skip time during these as something is actually running
+            busy = (
+                self._decision_in_flight is not None
+                or poller_deadline > time.monotonic()
+            )
+            if self._unlockers > 0 and not busy:
+                fire_at = self.clock.next_timer_at()
+                if fire_at is not None:
+                    self.clock.advance_to(fire_at)
+                    continue
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(self._next_wake_delay(poller_deadline)):
+                    await changed.wait()

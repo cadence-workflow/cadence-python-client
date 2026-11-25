@@ -290,11 +290,8 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
         run_id = workflow_execution.run_id if workflow_execution else "unknown"
         workflow_type = task.workflow_type.name if task.workflow_type else "unknown"
 
-        # For query tasks, respond with a query failure instead of decision failure
-        if task.HasField("query"):
-            await self._respond_query_task_failed(task, str(error))
-            return
-
+        # Logged before the query branch so query tasks report it too. The
+        # workflow engine and base task handler do not log it.
         if isinstance(error, VersionMismatchError):
             # A version that is too new is expected while a rolling deployment
             # is in progress, so it is a warning. A version that is too old
@@ -315,9 +312,16 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
                     "attempt": task.attempt,
                     "version_mismatch_type": error.mismatch_type,
                     "error_message": str(error),
+                    "is_query_task": task.HasField("query"),
                 },
             )
-        else:
+
+        # For query tasks, respond with a query failure instead of decision failure
+        if task.HasField("query"):
+            await self._respond_query_task_failed(task, str(error))
+            return
+
+        if not isinstance(error, VersionMismatchError):
             logger.error(
                 "Decision task processing failure",
                 extra={

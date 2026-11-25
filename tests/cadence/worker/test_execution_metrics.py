@@ -24,6 +24,7 @@ from cadence.api.v1.history_pb2 import (
     HistoryEvent,
     History,
 )
+from cadence.api.v1.query_pb2 import QUERY_RESULT_TYPE_FAILED
 from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
 from cadence import workflow
 from cadence.client import Client
@@ -772,6 +773,45 @@ class TestVersionMismatchReporting:
         ]
         # The decision task still fails, so it is retried.
         handler._client.worker_stub.RespondDecisionTaskFailed.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "version, expected_level",
+        [(2, logging.WARNING), (0, logging.ERROR)],
+    )
+    async def test_query_task_logs_once_and_fails_the_query(
+        self, caplog, version: int, expected_level: int
+    ):
+        handler = _make_handler(_mock_emitter(), _mock_registry())
+        error = VersionMismatchError("change", version, 1, 1)
+        task = _make_task(with_query=True)
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(
+                handler,
+                "_handle_task_implementation",
+                new=AsyncMock(side_effect=error),
+            ),
+        ):
+            await handler.handle_task(task)
+
+        mismatches = [
+            r for r in caplog.records if r.getMessage() == "Workflow version mismatch."
+        ]
+        assert len(mismatches) == 1
+        assert mismatches[0].levelno == expected_level
+        assert not [
+            r for r in caplog.records if "Error handling task" in r.getMessage()
+        ]
+
+        stub = handler._client.worker_stub
+        stub.RespondQueryTaskCompleted.assert_awaited_once()
+        request = stub.RespondQueryTaskCompleted.await_args.args[0]
+        assert request.task_token == task.task_token
+        assert request.result.result_type == QUERY_RESULT_TYPE_FAILED
+        assert request.result.error_message == str(error)
+        stub.RespondDecisionTaskFailed.assert_not_called()
 
 
 async def _async_iter(items):

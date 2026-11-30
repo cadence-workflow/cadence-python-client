@@ -26,6 +26,10 @@ class RetryPolicy(TypedDict, total=False):
     maximum_interval: timedelta | None
     maximum_attempts: int | None
     non_retryable_error_reasons: list[str] | None
+    """Failure reasons that stop retries. An ``ApplicationError``'s reason is
+    its ``reason``, any other exception's reason is its class name, and a
+    timeout's reason is ``cadenceInternal:Timeout <TYPE>``, such as
+    ``cadenceInternal:Timeout START_TO_CLOSE``."""
     expiration_interval: timedelta | None
 
 

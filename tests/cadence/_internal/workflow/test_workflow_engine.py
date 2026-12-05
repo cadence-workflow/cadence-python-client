@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, List, Mapping
 
 import pytest
-from cadence.api.v1.common_pb2 import ActivityType, Payload, WorkflowType
+from cadence.api.v1.common_pb2 import ActivityType, Header, Payload, WorkflowType
 from cadence.api.v1.decision_pb2 import CancelWorkflowExecutionDecisionAttributes
 from cadence.api.v1.history_pb2 import (
     ActivityTaskScheduledEventAttributes,
@@ -13,6 +13,7 @@ from cadence.api.v1.history_pb2 import (
     DecisionTaskScheduledEventAttributes,
     DecisionTaskStartedEventAttributes,
     HistoryEvent,
+    MarkerRecordedEventAttributes,
     StartChildWorkflowExecutionInitiatedEventAttributes,
     TimerStartedEventAttributes,
     UpsertWorkflowSearchAttributesEventAttributes,
@@ -25,15 +26,20 @@ from cadence._internal.workflow.deterministic_event_loop import (
     FatalDecisionError,
     fail_decision,
 )
+from cadence._internal.workflow.statemachine.marker_state_machine import (
+    MARKER_HEADER_KEY,
+    VERSION_MARKER_NAME,
+    encode_marker_header,
+)
 from cadence._internal.workflow.versioning import (
-    VersionMismatchType,
     VersionMismatchError,
+    VersionMismatchType,
+    encode_version_marker_details,
 )
 from cadence._internal.workflow.workflow_engine import WorkflowEngine
 from cadence import workflow
 from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import (
-    DEFAULT_VERSION,
     SearchAttributeType,
     WorkflowContext,
     WorkflowDefinition,
@@ -159,11 +165,10 @@ class TaskGroupFatalWorkflow:
         return "unreachable"
 
 
-class VersionMismatchWorkflow:
+class GetVersionWorkflow:
     @workflow.run
     async def run(self):
-        # What get_version raises when an old worker sees a newer recorded version.
-        fail_decision(VersionMismatchError("change", 2, DEFAULT_VERSION, 1))
+        return workflow.get_version("change", 1, 1)
 
 
 class ScheduleAfterFatalWorkflow:
@@ -586,25 +591,34 @@ class TestWorkflowEngine:
         with pytest.raises(FatalDecisionError, match="fatal"):
             workflow_engine.process_decision(_start_events())
 
-    def test_version_mismatch_is_raised_unchanged_and_not_logged(self, caplog):
+    @pytest.mark.parametrize(
+        "recorded_version, expected_type",
+        [(2, VersionMismatchType.TOO_NEW), (0, VersionMismatchType.TOO_OLD)],
+    )
+    def test_get_version_mismatch_keeps_its_type_through_replay(
+        self, caplog, recorded_version: int, expected_type: VersionMismatchType
+    ):
+        # The history has a Version marker recorded by another worker. This
+        # code only supports version 1, so the real get_version call fails.
         workflow_engine = create_workflow_engine(
             WorkflowDefinition.wrap(
-                VersionMismatchWorkflow,
-                WorkflowDefinitionOptions(name="version_mismatch_workflow"),
+                GetVersionWorkflow,
+                WorkflowDefinitionOptions(name="get_version_workflow"),
             )
         )
 
         with caplog.at_level(logging.DEBUG):
             with pytest.raises(VersionMismatchError) as exc_info:
-                workflow_engine.process_decision(_start_events())
+                workflow_engine.process_decision(
+                    _history_with_version_marker(recorded_version)
+                )
 
-        assert exc_info.value.mismatch_type == VersionMismatchType.TOO_NEW
-        # The decision task handler reports it at its own level.
-        assert not [
-            r
-            for r in caplog.records
-            if r.getMessage() == "Decision task processing failed"
-        ]
+        error = exc_info.value
+        assert error.mismatch_type is expected_type
+        assert (error.change_id, error.version) == ("change", recorded_version)
+        assert (error.min_supported, error.max_supported) == (1, 1)
+        # The decision task handler logs it, not the engine.
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def test_caught_fatal_decision_error_blocks_new_decisions(self):
         ScheduleAfterFatalWorkflow.attempts = []
@@ -705,6 +719,39 @@ def _start_events() -> list[HistoryEvent]:
             3,
             decision_task_started_event_attributes=DecisionTaskStartedEventAttributes(
                 scheduled_event_id=2
+            ),
+        ),
+    ]
+
+
+def _history_with_version_marker(version: int) -> list[HistoryEvent]:
+    return [
+        *_start_events(),
+        _event(
+            4,
+            decision_task_completed_event_attributes=DecisionTaskCompletedEventAttributes(
+                scheduled_event_id=2, started_event_id=3
+            ),
+        ),
+        _event(
+            5,
+            marker_recorded_event_attributes=MarkerRecordedEventAttributes(
+                marker_name=VERSION_MARKER_NAME,
+                details=encode_version_marker_details(version),
+                header=Header(
+                    fields={MARKER_HEADER_KEY: encode_marker_header("change")}
+                ),
+                decision_task_completed_event_id=4,
+            ),
+        ),
+        _event(
+            6,
+            decision_task_scheduled_event_attributes=DecisionTaskScheduledEventAttributes(),
+        ),
+        _event(
+            7,
+            decision_task_started_event_attributes=DecisionTaskStartedEventAttributes(
+                scheduled_event_id=6
             ),
         ),
     ]

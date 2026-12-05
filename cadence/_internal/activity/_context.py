@@ -80,11 +80,9 @@ class _Context(ActivityContext):
     async def _heartbeat_periodically(self, interval: timedelta) -> None:
         while True:
             await asyncio.sleep(interval.total_seconds())
-            cancel_requested = await self._heartbeat_sender.resend_heartbeat()
             # Keep heartbeating once cancellation is requested, so that the
-            # activity isn't timed out while it cleans up, but only deliver the
-            # request once.
-            if cancel_requested and not self.is_cancelled():
+            # activity isn't timed out while it cleans up.
+            if await self._heartbeat_sender.resend_heartbeat():
                 self._deliver_cancellation()
 
     async def _wait_pending_heartbeats(self) -> None:
@@ -133,7 +131,9 @@ class _Context(ActivityContext):
             pass
 
     def _deliver_cancellation(self) -> None:
-        if self._activity_task is not None:
+        # Only deliver the request once, so that an activity cleaning up after
+        # cancellation isn't cancelled again by later heartbeats.
+        if self._activity_task is not None and not self.is_cancelled():
             self._cancel_event.set()
             self._activity_task.cancel()
 

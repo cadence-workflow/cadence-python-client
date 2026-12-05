@@ -555,6 +555,50 @@ async def test_activity_async_cancellation(client):
     worker_stub.RespondActivityTaskFailed.assert_not_called()
 
 
+async def test_activity_async_cancellation_is_delivered_once(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    cleaning_up = asyncio.Event()
+
+    async def record_heartbeat(request):
+        if request.details == Payload(data=b'"second"'):
+            await asyncio.wait_for(cleaning_up.wait(), timeout=5)
+        return RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type")
+    async def activity_fn():
+        activity.heartbeat("first")
+        activity.heartbeat("second")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cleaning_up.set()
+        # The heartbeat still in flight doesn't interrupt the cleanup
+        await asyncio.sleep(0.1)
+        return "cleaned up"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(fake_task("activity_type", ""))
+
+    assert worker_stub.RecordActivityTaskHeartbeat.call_count == 2
+    worker_stub.RespondActivityTaskCompleted.assert_called_once_with(
+        RespondActivityTaskCompletedRequest(
+            task_token=b"task_token",
+            result=Payload(data=b'"cleaned up"'),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCanceled.assert_not_called()
+    worker_stub.RespondActivityTaskFailed.assert_not_called()
+
+
 async def test_activity_async_cancellation_reports_cancelled_error_args(client):
     worker_stub = client.worker_stub
     worker_stub.RespondActivityTaskCanceled = AsyncMock(

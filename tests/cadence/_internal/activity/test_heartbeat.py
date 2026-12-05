@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -167,3 +168,31 @@ async def test_resend_heartbeat_returns_false_on_rpc_failure(sender, worker_stub
     )
 
     assert await sender.resend_heartbeat() is False
+
+
+async def test_resend_heartbeat_sends_details_of_heartbeat_in_flight(
+    sender, worker_stub
+):
+    heartbeats: list[RecordActivityTaskHeartbeatRequest] = []
+    heartbeat_in_flight = asyncio.Event()
+    complete_heartbeat = asyncio.Event()
+
+    async def record_heartbeat(request):
+        heartbeats.append(request)
+        if len(heartbeats) == 1:
+            heartbeat_in_flight.set()
+            await complete_heartbeat.wait()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    heartbeat = asyncio.create_task(sender.send_heartbeat("progress"))
+    await asyncio.wait_for(heartbeat_in_flight.wait(), timeout=5)
+    await sender.resend_heartbeat()
+    complete_heartbeat.set()
+    await heartbeat
+
+    assert [request.details for request in heartbeats] == [
+        Payload(data=b'"progress"'),
+        Payload(data=b'"progress"'),
+    ]

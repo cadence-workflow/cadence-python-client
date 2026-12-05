@@ -226,16 +226,18 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
                 task.query if is_query_task else None,
             )
         except (Exception, FatalDecisionError) as e:
+            # The decision execution failed either way, so existing
+            # execution-failure alerts keep firing, as in the Go client.
+            emitter.counter(DECISION_EXECUTION_FAILED_COUNTER)
             if isinstance(e, VersionMismatchError):
-                # Reported apart from other failures so that rolling deployments
-                # do not look like workflow crashes. The decision task still
-                # fails and is retried as before.
+                # Counted apart from panics so that rolling deployments do not
+                # look like workflow crashes. The decision task still fails and
+                # is retried as before.
                 emitter.counter(
                     DECISION_TASK_VERSION_MISMATCH_COUNTER,
                     tags={TAG_VERSION_MISMATCH_TYPE: e.mismatch_type.value},
                 )
             else:
-                emitter.counter(DECISION_EXECUTION_FAILED_COUNTER)
                 emitter.counter(DECISION_TASK_PANIC_COUNTER)
                 if isinstance(e, NonDeterminismError):
                     emitter.counter(NON_DETERMINISTIC_ERROR)

@@ -709,7 +709,7 @@ class TestVersionMismatchReporting:
         "version, expected_type",
         [(2, "toonew"), (0, "tooold")],
     )
-    async def test_counts_only_the_version_mismatch_counter(
+    async def test_counts_a_version_mismatch_instead_of_a_panic(
         self, version: int, expected_type: str
     ):
         emitter = _mock_emitter()
@@ -724,7 +724,8 @@ class TestVersionMismatchReporting:
         )
         counter_names = [c.args[0] for c in _tagged(emitter).counter.call_args_list]
         assert DECISION_TASK_PANIC_COUNTER not in counter_names
-        assert DECISION_EXECUTION_FAILED_COUNTER not in counter_names
+        # The decision execution still failed, as in the Go client.
+        assert counter_names.count(DECISION_EXECUTION_FAILED_COUNTER) == 1
 
     @pytest.mark.asyncio
     async def test_other_fatal_errors_still_count_as_panics(self):

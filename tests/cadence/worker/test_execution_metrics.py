@@ -844,6 +844,60 @@ class TestVersionMismatchReporting:
 
 
 # ---------------------------------------------------------------------------
+# DecisionTaskHandler: failure logging
+# ---------------------------------------------------------------------------
+
+
+class TestFailureLogging:
+    @staticmethod
+    def _errors(caplog):
+        return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_unregistered_workflow_type_is_logged_once(self, caplog):
+        # The default registry is empty, so the workflow type is not found.
+        handler = _make_handler()
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(_make_task())
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Decision task processing failure"
+        assert errors[0].error_type == "KeyError"
+        handler._client.worker_stub.RespondDecisionTaskFailed.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unregistered_workflow_type_on_a_query_task_is_logged_once(
+        self, caplog
+    ):
+        handler = _make_handler()
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(_make_task(with_query=True))
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Workflow type not found in registry"
+        handler._client.worker_stub.RespondQueryTaskCompleted.assert_awaited_once()
+        handler._client.worker_stub.RespondDecisionTaskFailed.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_missing_workflow_execution_is_logged_once(self, caplog):
+        handler = _make_handler()
+        task = _make_task()
+        task.workflow_execution = None
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(task)
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Decision task processing failure"
+        assert errors[0].error_type == "ValueError"
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 

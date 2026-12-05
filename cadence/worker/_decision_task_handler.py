@@ -118,9 +118,7 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
         workflow_type = task.workflow_type
 
         if not workflow_execution or not workflow_type:
-            logger.error(
-                "Decision task missing workflow execution or type. Task: %r", task
-            )
+            # handle_task_failure logs it.
             raise ValueError("Missing workflow execution or type")
 
         workflow_id = workflow_execution.workflow_id
@@ -152,20 +150,22 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
         try:
             workflow_definition = self._registry.get_workflow(workflow_type_name)
         except KeyError:
-            logger.error(
-                "Workflow type not found in registry",
-                extra={
-                    "workflow_type": workflow_type_name,
-                    "workflow_id": workflow_id,
-                    "run_id": run_id,
-                    "error_type": "workflow_not_registered",
-                },
-            )
             if is_query_task:
+                # Not raised, so handle_task_failure does not log it.
+                logger.error(
+                    "Workflow type not found in registry",
+                    extra={
+                        "workflow_type": workflow_type_name,
+                        "workflow_id": workflow_id,
+                        "run_id": run_id,
+                        "error_type": "workflow_not_registered",
+                    },
+                )
                 await self._respond_query_task_failed(
                     task, f"Workflow type '{workflow_type_name}' not found"
                 )
                 return
+            # handle_task_failure logs it.
             raise KeyError(f"Workflow type '{workflow_type_name}' not found")
 
         # fetch full workflow history

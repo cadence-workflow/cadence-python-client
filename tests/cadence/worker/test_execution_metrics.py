@@ -7,6 +7,7 @@ import pytest
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 from google.protobuf.timestamp_pb2 import Timestamp
+from grpc import StatusCode
 
 from cadence.api.v1.common_pb2 import ActivityType, WorkflowExecution
 from cadence.api.v1.decision_pb2 import (
@@ -27,6 +28,7 @@ from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
 from cadence import workflow
 from cadence.client import Client
 from cadence.data_converter import DefaultDataConverter
+from cadence.error import CadenceRpcError
 from cadence.metrics import MetricsEmitter
 from cadence.metrics.constants import (
     DECISION_EXECUTION_FAILED_COUNTER,
@@ -45,7 +47,9 @@ from cadence.metrics.constants import (
     WORKFLOW_END_TO_END_LATENCY,
     WORKFLOW_FAILED_COUNTER,
     WORKFLOW_GET_HISTORY_COUNTER,
+    WORKFLOW_GET_HISTORY_FAILED_COUNTER,
     WORKFLOW_GET_HISTORY_LATENCY,
+    WORKFLOW_GET_HISTORY_SUCCEED_COUNTER,
 )
 from cadence.worker._decision_task_handler import DecisionTaskHandler
 from cadence.worker._registry import Registry
@@ -524,9 +528,44 @@ class TestHistoryFetchMetrics:
         events = [e async for e in iterate_history_events(task, client, emitter)]
 
         assert len(events) == 2
-        emitter.counter.assert_any_call(WORKFLOW_GET_HISTORY_COUNTER)
+        counter_names = [c.args[0] for c in emitter.counter.call_args_list]
+        assert counter_names == [
+            WORKFLOW_GET_HISTORY_COUNTER,
+            WORKFLOW_GET_HISTORY_SUCCEED_COUNTER,
+        ]
         histogram_names = [c.args[0] for c in emitter.histogram.call_args_list]
         assert WORKFLOW_GET_HISTORY_LATENCY in histogram_names
+
+    @pytest.mark.asyncio
+    async def test_emits_get_history_failed_counter_on_error(self):
+        from cadence._internal.workflow.history_event_iterator import (
+            iterate_history_events,
+        )
+
+        emitter = _mock_emitter()
+
+        client = _mock_client()
+        client.workflow_stub.GetWorkflowExecutionHistory = AsyncMock(
+            side_effect=CadenceRpcError("unavailable", StatusCode.UNAVAILABLE)
+        )
+
+        task = _make_task()
+        task.workflow_execution = WorkflowExecution(workflow_id="wf-1", run_id="run-1")
+        task.next_page_token = b"page-token"
+
+        events = []
+        with pytest.raises(CadenceRpcError):
+            async for event in iterate_history_events(task, client, emitter):
+                events.append(event)
+
+        # The events of the first page are still returned before the fetch fails
+        assert len(events) == 1
+        counter_names = [c.args[0] for c in emitter.counter.call_args_list]
+        assert counter_names == [
+            WORKFLOW_GET_HISTORY_COUNTER,
+            WORKFLOW_GET_HISTORY_FAILED_COUNTER,
+        ]
+        emitter.histogram.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_no_metrics_emitted_for_single_page(self):

@@ -290,8 +290,20 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
         run_id = workflow_execution.run_id if workflow_execution else "unknown"
         workflow_type = task.workflow_type.name if task.workflow_type else "unknown"
 
-        # Logged before the query branch so query tasks report it too. The
-        # workflow engine and base task handler do not log it.
+        is_query_task = task.HasField("query")
+        log_fields = {
+            "workflow_type": workflow_type,
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "started_event_id": task.started_event_id,
+            "attempt": task.attempt,
+            "is_query_task": is_query_task,
+            "error_type": type(error).__name__,
+            "error_message": str(error),
+        }
+
+        # This is the only place a decision task failure is logged. It runs
+        # before the query branch so query task failures are logged too.
         if isinstance(error, VersionMismatchError):
             # A version that is too new is expected while a rolling deployment
             # is in progress, so it is a warning. A version that is too old
@@ -305,37 +317,22 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
                 log_level,
                 "Workflow version mismatch.",
                 extra={
-                    "workflow_type": workflow_type,
-                    "workflow_id": workflow_id,
-                    "run_id": run_id,
-                    "started_event_id": task.started_event_id,
-                    "attempt": task.attempt,
+                    **log_fields,
                     "version_mismatch_type": error.mismatch_type.value,
-                    "error_message": str(error),
-                    "is_query_task": task.HasField("query"),
                 },
+                exc_info=error,
+            )
+        else:
+            logger.error(
+                "Decision task processing failure",
+                extra=log_fields,
+                exc_info=error,
             )
 
         # For query tasks, respond with a query failure instead of decision failure
-        if task.HasField("query"):
+        if is_query_task:
             await self._respond_query_task_failed(task, str(error))
             return
-
-        if not isinstance(error, VersionMismatchError):
-            logger.error(
-                "Decision task processing failure",
-                extra={
-                    "workflow_type": workflow_type,
-                    "workflow_id": workflow_id,
-                    "run_id": run_id,
-                    "started_event_id": task.started_event_id,
-                    "attempt": task.attempt,
-                    "error_type": type(error).__name__,
-                    "error_message": str(error),
-                    "is_query_task": task.HasField("query"),
-                },
-                exc_info=True,
-            )
 
         # Determine the failure cause
         # TODO revisit failure cause logic

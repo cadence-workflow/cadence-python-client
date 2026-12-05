@@ -13,7 +13,6 @@ from cadence._internal.workflow.deterministic_event_loop import (
     FatalDecisionError,
 )
 from cadence._internal.workflow.statemachine.decision_manager import DecisionManager
-from cadence._internal.workflow.versioning import VersionMismatchError
 from cadence._internal.workflow.workflow_instance import WorkflowInstance
 from cadence.api.v1.decision_pb2 import (
     CancelWorkflowExecutionDecisionAttributes,
@@ -99,54 +98,33 @@ class WorkflowEngine:
         Returns:
             DecisionResult containing the list of decisions
         """
-        try:
-            # Activate workflow context for the entire decision processing
-            with _activate_workflow_context(self._workflow_context):
-                with extract_headers(self._context_propagators, self._headers):
-                    # Log decision task processing start with full context (matches Java ReplayDecisionTaskHandler)
-                    logger.info(
-                        "Processing decision task for workflow",
-                        extra={
-                            "workflow_type": self._context.info().workflow_type,
-                            "workflow_id": self._context.info().workflow_id,
-                            "run_id": self._context.info().workflow_run_id,
-                            "query": query.query_type if query else None,
-                        },
-                    )
+        # Activate workflow context for the entire decision processing
+        with _activate_workflow_context(self._workflow_context):
+            with extract_headers(self._context_propagators, self._headers):
+                # Log decision task processing start with full context (matches Java ReplayDecisionTaskHandler)
+                logger.info(
+                    "Processing decision task for workflow",
+                    extra={
+                        "workflow_type": self._context.info().workflow_type,
+                        "workflow_id": self._context.info().workflow_id,
+                        "run_id": self._context.info().workflow_run_id,
+                        "query": query.query_type if query else None,
+                    },
+                )
 
-                    # Create DecisionEventsIterator for structured event processing
-                    events_iterator = DecisionEventsIterator(events)
+                # Create DecisionEventsIterator for structured event processing
+                events_iterator = DecisionEventsIterator(events)
 
-                    # Process decision events using iterator-driven approach
-                    self._process_decision_events(self._context, events_iterator)
+                # Process decision events using iterator-driven approach
+                self._process_decision_events(self._context, events_iterator)
 
-                    if query:
-                        return self._execute_query(query)
+                if query:
+                    return self._execute_query(query)
 
-                    # Collect all pending decisions from state machines
-                    decisions = self._decision_manager.collect_pending_decisions()
+                # Collect all pending decisions from state machines
+                decisions = self._decision_manager.collect_pending_decisions()
 
-                    return DecisionResult(decisions=decisions, query_result=None)
-
-        # TODO: reevaluate if this is needed to log error here or in the caller
-        except VersionMismatchError:
-            # The decision task handler reports version mismatches at their own
-            # level, so they are not logged here as errors.
-            raise
-        except (Exception, FatalDecisionError) as e:
-            # Log decision task failure with full context (matches Java ReplayDecisionTaskHandler)
-            logger.error(
-                "Decision task processing failed",
-                extra={
-                    "workflow_type": self._context.info().workflow_type,
-                    "workflow_id": self._context.info().workflow_id,
-                    "run_id": self._context.info().workflow_run_id,
-                    "error_type": type(e).__name__,
-                },
-                exc_info=True,
-            )
-            # Re-raise the exception so the handler can properly handle the failure
-            raise
+                return DecisionResult(decisions=decisions, query_result=None)
 
     def _execute_query(self, query: WorkflowQuery) -> DecisionResult:
         query_def = self._workflow_definition.queries.get(query.query_type)

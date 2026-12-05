@@ -762,10 +762,13 @@ class TestVersionMismatchReporting:
             r for r in caplog.records if r.getMessage() == "Workflow version mismatch."
         ]
         assert len(mismatches) == 1
-        assert mismatches[0].levelno == expected_level
-        assert not [
-            r for r in caplog.records if "Error handling task" in r.getMessage()
-        ]
+        record = mismatches[0]
+        assert record.levelno == expected_level
+        # The traceback shows which get_version call failed.
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert record.error_type == "VersionMismatchError"
+        assert record.version_mismatch_type == error.mismatch_type.value
+        assert record.is_query_task is False
         assert not [
             r
             for r in caplog.records
@@ -801,8 +804,11 @@ class TestVersionMismatchReporting:
         ]
         assert len(mismatches) == 1
         assert mismatches[0].levelno == expected_level
+        assert mismatches[0].is_query_task is True
         assert not [
-            r for r in caplog.records if "Error handling task" in r.getMessage()
+            r
+            for r in caplog.records
+            if r.getMessage() == "Decision task processing failure"
         ]
 
         stub = handler._client.worker_stub
@@ -812,6 +818,33 @@ class TestVersionMismatchReporting:
         assert request.result.result_type == QUERY_RESULT_TYPE_FAILED
         assert request.result.error_message == str(error)
         stub.RespondDecisionTaskFailed.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_query", [False, True])
+    async def test_other_failures_are_logged_once_with_the_traceback(
+        self, caplog, with_query: bool
+    ):
+        handler = _make_handler(_mock_emitter(), _mock_registry())
+        error = FatalDecisionError("fatal")
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(
+                handler,
+                "_handle_task_implementation",
+                new=AsyncMock(side_effect=error),
+            ),
+        ):
+            await handler.handle_task(_make_task(with_query=with_query))
+
+        failures = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(failures) == 1
+        record = failures[0]
+        assert record.getMessage() == "Decision task processing failure"
+        assert record.levelno == logging.ERROR
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert record.error_type == "FatalDecisionError"
+        assert record.is_query_task is with_query
 
 
 async def _async_iter(items):

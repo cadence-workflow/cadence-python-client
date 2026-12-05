@@ -13,7 +13,9 @@ from cadence.client import Client
 from cadence.metrics import MetricsEmitter, duration_from_nanoseconds
 from cadence.metrics.constants import (
     WORKFLOW_GET_HISTORY_COUNTER,
+    WORKFLOW_GET_HISTORY_FAILED_COUNTER,
     WORKFLOW_GET_HISTORY_LATENCY,
+    WORKFLOW_GET_HISTORY_SUCCEED_COUNTER,
 )
 
 
@@ -33,18 +35,23 @@ async def iterate_history_events(
             yield event
         if not next_page_token:
             break
+        metrics_emitter.counter(WORKFLOW_GET_HISTORY_COUNTER)
         fetch_start_ns = time.monotonic_ns()
-        response: GetWorkflowExecutionHistoryResponse = (
-            await client.workflow_stub.GetWorkflowExecutionHistory(
-                GetWorkflowExecutionHistoryRequest(
-                    domain=client.domain,
-                    workflow_execution=workflow_execution,
-                    next_page_token=next_page_token,
-                    page_size=PAGE_SIZE,
+        try:
+            response: GetWorkflowExecutionHistoryResponse = (
+                await client.workflow_stub.GetWorkflowExecutionHistory(
+                    GetWorkflowExecutionHistoryRequest(
+                        domain=client.domain,
+                        workflow_execution=workflow_execution,
+                        next_page_token=next_page_token,
+                        page_size=PAGE_SIZE,
+                    )
                 )
             )
-        )
-        metrics_emitter.counter(WORKFLOW_GET_HISTORY_COUNTER)
+        except Exception:
+            metrics_emitter.counter(WORKFLOW_GET_HISTORY_FAILED_COUNTER)
+            raise
+        metrics_emitter.counter(WORKFLOW_GET_HISTORY_SUCCEED_COUNTER)
         metrics_emitter.histogram(
             WORKFLOW_GET_HISTORY_LATENCY,
             duration_from_nanoseconds(time.monotonic_ns() - fetch_start_ns),

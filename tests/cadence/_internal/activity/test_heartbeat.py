@@ -121,3 +121,49 @@ async def test_heartbeat_returns_false_on_rpc_failure(worker_stub, data_converte
         previous_details=Payload(),
     )
     assert await sender.send_heartbeat() is False
+
+
+async def test_resend_heartbeat_sends_previous_details(worker_stub, data_converter):
+    sender = _HeartbeatSender(
+        worker_stub=worker_stub,
+        data_converter=data_converter,
+        task_token=b"task_token",
+        identity="test-identity",
+        previous_details=Payload(data=b'"checkpoint"'),
+    )
+
+    await sender.resend_heartbeat()
+
+    worker_stub.RecordActivityTaskHeartbeat.assert_called_once_with(
+        RecordActivityTaskHeartbeatRequest(
+            task_token=b"task_token",
+            details=Payload(data=b'"checkpoint"'),
+            identity="test-identity",
+        )
+    )
+
+
+async def test_resend_heartbeat_sends_latest_details(sender, worker_stub):
+    await sender.send_heartbeat("step1", 10)
+    await sender.resend_heartbeat()
+
+    assert worker_stub.RecordActivityTaskHeartbeat.call_count == 2
+    resent = worker_stub.RecordActivityTaskHeartbeat.call_args[0][0]
+    assert resent.details == Payload(data=b'"step1" 10')
+    assert sender.get_details(str, int) == ["step1", 10]
+
+
+async def test_resend_heartbeat_returns_true_when_cancel_requested(sender, worker_stub):
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(
+        return_value=RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+    )
+
+    assert await sender.resend_heartbeat() is True
+
+
+async def test_resend_heartbeat_returns_false_on_rpc_failure(sender, worker_stub):
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(
+        side_effect=Exception("rpc error")
+    )
+
+    assert await sender.resend_heartbeat() is False

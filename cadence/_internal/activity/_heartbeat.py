@@ -30,15 +30,27 @@ class _HeartbeatSender:
     async def send_heartbeat(self, *details: Any) -> bool:
         try:
             payload = self._data_converter.to_data(list(details))
-            response = await self._worker_stub.RecordActivityTaskHeartbeat(
-                RecordActivityTaskHeartbeatRequest(
-                    task_token=self._task_token,
-                    details=payload,
-                    identity=self._identity,
-                )
-            )
+            cancel_requested = await self._record_heartbeat(payload)
             self._previous_details = payload
-            return bool(response.cancel_requested)
+            return cancel_requested
         except Exception:
             _logger.warning("Heartbeat failed", exc_info=True)
             return False
+
+    async def resend_heartbeat(self) -> bool:
+        """Heartbeat with the latest details again, so that they're kept."""
+        try:
+            return await self._record_heartbeat(self._previous_details)
+        except Exception:
+            _logger.warning("Heartbeat failed", exc_info=True)
+            return False
+
+    async def _record_heartbeat(self, details: Payload) -> bool:
+        response = await self._worker_stub.RecordActivityTaskHeartbeat(
+            RecordActivityTaskHeartbeatRequest(
+                task_token=self._task_token,
+                details=details,
+                identity=self._identity,
+            )
+        )
+        return bool(response.cancel_requested)

@@ -1,11 +1,8 @@
-import logging
 from abc import ABC, abstractmethod
 from typing import TypeVar, Generic
 
 from cadence._internal.workflow.deterministic_event_loop import FatalDecisionError
 from cadence.metrics import MetricsEmitter, NoOpMetricsEmitter
-
-logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -43,7 +40,7 @@ class BaseTaskHandler(ABC, Generic[T]):
             await self._handle_task_implementation(task)
 
         except (Exception, FatalDecisionError) as e:
-            logger.exception(f"Error handling task: {e}")
+            # handle_task_failure logs the failure, once, with the task's context.
             await self.handle_task_failure(task, e)
 
     @abstractmethod

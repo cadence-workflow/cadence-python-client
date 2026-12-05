@@ -677,11 +677,6 @@ class TestNonDeterminismMetrics:
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # DecisionTaskHandler: get_version mismatches
 # ---------------------------------------------------------------------------
 
@@ -846,6 +841,11 @@ class TestVersionMismatchReporting:
         assert record.exc_info is not None and record.exc_info[1] is error
         assert record.error_type == "FatalDecisionError"
         assert record.is_query_task is with_query
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 
 async def _async_iter(items):

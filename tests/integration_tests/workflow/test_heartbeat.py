@@ -118,6 +118,23 @@ class NoHeartbeatWorkflow:
         ).execute(iterations)
 
 
+@registry.activity(enable_auto_heartbeat=True)
+def auto_heartbeat_activity(iterations: int) -> str:
+    for _ in range(iterations):
+        time.sleep(0.75)
+    return "done"
+
+
+@registry.workflow()
+class AutoHeartbeatWorkflow:
+    @workflow.run
+    async def run(self, iterations: int) -> str:
+        return await auto_heartbeat_activity.with_options(
+            schedule_to_close_timeout=timedelta(seconds=30),
+            heartbeat_timeout=timedelta(seconds=2),
+        ).execute(iterations)
+
+
 async def test_heartbeat_keeps_activity_alive(helper: CadenceHelper):
     async with helper.worker(registry) as worker:
         execution = await worker.client.start_workflow(
@@ -185,6 +202,33 @@ async def test_activity_without_heartbeat_times_out(helper: CadenceHelper):
         assert (
             timed_out_events[-1].activity_task_timed_out_event_attributes.timeout_type
             == TIMEOUT_TYPE_HEARTBEAT
+        )
+
+
+async def test_auto_heartbeat_keeps_activity_alive(helper: CadenceHelper):
+    async with helper.worker(registry) as worker:
+        execution = await worker.client.start_workflow(
+            "AutoHeartbeatWorkflow",
+            4,
+            task_list=worker.task_list,
+            execution_start_to_close_timeout=timedelta(seconds=30),
+        )
+
+        response: GetWorkflowExecutionHistoryResponse = await worker.client.workflow_stub.GetWorkflowExecutionHistory(
+            GetWorkflowExecutionHistoryRequest(
+                domain=DOMAIN_NAME,
+                workflow_execution=execution,
+                wait_for_new_event=True,
+                history_event_filter_type=EventFilterType.EVENT_FILTER_TYPE_CLOSE_EVENT,
+                skip_archival=True,
+            )
+        )
+
+        assert (
+            '"done"'
+            == response.history.events[
+                -1
+            ].workflow_execution_completed_event_attributes.result.data.decode()
         )
 
 

@@ -77,6 +77,18 @@ def sync_cancellable() -> str:
     raise AssertionError("expected cancellation")
 
 
+@activity.defn(enable_auto_heartbeat=True)
+async def auto_heartbeating() -> str:
+    await asyncio.sleep(0.3)
+    return "done"
+
+
+@activity.defn(enable_auto_heartbeat=True)
+async def auto_heartbeating_cancellable() -> str:
+    await asyncio.sleep(10)
+    return "should not reach here"
+
+
 class GreeterActivities:
     def __init__(self, greeting: str) -> None:
         self._greeting = greeting
@@ -162,6 +174,25 @@ async def test_heartbeat_is_recorded(env: TestActivityEnvironment):
     assert result == "done"
     assert env.heartbeat_count == 1
     assert env.get_heartbeat_details(str, int) == ["progress", 50]
+
+
+async def test_auto_heartbeat_is_recorded():
+    with TestActivityEnvironment(
+        heartbeat_timeout=timedelta(milliseconds=100)
+    ) as environment:
+        environment.set_heartbeat_details("checkpoint")
+        assert await environment.execute_activity(auto_heartbeating) == "done"
+        assert environment.heartbeat_count > 0
+        assert environment.get_heartbeat_details(str) == ["checkpoint"]
+
+
+async def test_auto_heartbeat_observes_cancellation():
+    with TestActivityEnvironment(
+        heartbeat_timeout=timedelta(milliseconds=100)
+    ) as environment:
+        environment.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await environment.execute_activity(auto_heartbeating_cancellable)
 
 
 async def test_registry_constructor(env: TestActivityEnvironment):

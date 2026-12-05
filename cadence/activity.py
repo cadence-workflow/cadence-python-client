@@ -185,7 +185,23 @@ class ActivityContext(ABC):
 
 
 class ActivityDefinitionOptions(TypedDict, total=False):
+    """Options for defining an activity.
+
+    ``name`` is the activity type name. It defaults to the function's qualified
+    name.
+
+    ``enable_auto_heartbeat`` makes the worker heartbeat while the activity
+    runs, every half of the heartbeat timeout the activity was scheduled with.
+    The heartbeat timeout then detects a worker that stopped running the
+    activity, e.g. because it crashed, without the activity having to call
+    :func:`heartbeat`. These heartbeats repeat the latest heartbeat details, and
+    a cancellation request they receive is delivered to the activity as usual.
+    It has no effect if the activity has no heartbeat timeout. Defaults to
+    ``False``.
+    """
+
     name: str
+    enable_auto_heartbeat: bool
 
 
 T = TypeVar("T", contravariant=True)
@@ -269,17 +285,18 @@ class ActivityDecorator:
         self, fn: Union[Callable[_P1, Awaitable[_R1]], Callable[_P2, _R2]]
     ) -> Union[_AsyncActivityDefinition[_P1, _R1], _SyncActivityDefinition[_P2, _R2]]:
         name = self._options.get("name", fn.__qualname__)
+        enable_auto_heartbeat = self._options.get("enable_auto_heartbeat", False)
         if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(fn.__call__):  # type: ignore
             async_fn = cast(Callable[_P1, Awaitable[_R1]], fn)
             async_def: _AsyncActivityDefinition[_P1, _R1] = AsyncImpl[_P1, _R1](
-                async_fn, name, FnSignature.of(async_fn)
+                async_fn, name, FnSignature.of(async_fn), enable_auto_heartbeat
             )
             if self._callback_fn is not None:
                 self._callback_fn(async_def)
             return async_def
         sync_fn = cast(Callable[_P2, _R2], fn)
         sync_def: _SyncActivityDefinition[_P2, _R2] = SyncImpl[_P2, _R2](
-            sync_fn, name, FnSignature.of(fn)
+            sync_fn, name, FnSignature.of(fn), enable_auto_heartbeat
         )
         if self._callback_fn is not None:
             self._callback_fn(sync_def)
@@ -341,18 +358,19 @@ class _ActivityMethodDecorator:
         _SyncActivityMethodDefinition[_T2, _P2, _R2],
     ]:
         name = self._options.get("name", fn.__qualname__)
+        enable_auto_heartbeat = self._options.get("enable_auto_heartbeat", False)
         if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(fn.__call__):  # type: ignore
             async_fn = cast(Callable[Concatenate[_T1, _P1], Awaitable[_R1]], fn)
             async_def: _AsyncActivityMethodDefinition[_T1, _P1, _R1] = AsyncMethodImpl[
                 _T1, _P1, _R1
-            ](async_fn, name, FnSignature.of(async_fn))
+            ](async_fn, name, FnSignature.of(async_fn), enable_auto_heartbeat)
             if self._callback_fn is not None:
                 self._callback_fn(async_def)
             return async_def
         sync_fn = cast(Callable[Concatenate[_T2, _P2], _R2], fn)
         sync_def: _SyncActivityMethodDefinition[_T2, _P2, _R2] = SyncMethodImpl[
             _T2, _P2, _R2
-        ](sync_fn, name, FnSignature.of(fn))
+        ](sync_fn, name, FnSignature.of(fn), enable_auto_heartbeat)
         if self._callback_fn is not None:
             self._callback_fn(sync_def)
         return sync_def

@@ -9,8 +9,8 @@ from cadence._internal.workflow.deterministic_event_loop import FatalDecisionErr
 from cadence._internal.workflow.history_event_iterator import iterate_history_events
 from cadence._internal.workflow.statemachine.nondeterminism import NonDeterminismError
 from cadence._internal.workflow.versioning import (
-    VERSION_MISMATCH_TOO_NEW,
     VersionMismatchError,
+    VersionMismatchType,
 )
 from cadence._internal.context import header_to_dict
 from cadence._internal.workflow.memo import memo_from_proto
@@ -232,7 +232,7 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
                 # fails and is retried as before.
                 emitter.counter(
                     DECISION_TASK_VERSION_MISMATCH_COUNTER,
-                    tags={TAG_VERSION_MISMATCH_TYPE: e.mismatch_type},
+                    tags={TAG_VERSION_MISMATCH_TYPE: e.mismatch_type.value},
                 )
             else:
                 emitter.counter(DECISION_EXECUTION_FAILED_COUNTER)
@@ -298,7 +298,7 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
             # means the code dropped support for a version still in use.
             log_level = (
                 logging.WARNING
-                if error.mismatch_type == VERSION_MISMATCH_TOO_NEW
+                if error.mismatch_type is VersionMismatchType.TOO_NEW
                 else logging.ERROR
             )
             logger.log(
@@ -310,7 +310,7 @@ class DecisionTaskHandler(BaseTaskHandler[PollForDecisionTaskResponse]):
                     "run_id": run_id,
                     "started_event_id": task.started_event_id,
                     "attempt": task.attempt,
-                    "version_mismatch_type": error.mismatch_type,
+                    "version_mismatch_type": error.mismatch_type.value,
                     "error_message": str(error),
                     "is_query_task": task.HasField("query"),
                 },

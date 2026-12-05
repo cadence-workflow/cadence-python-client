@@ -26,7 +26,7 @@ from cadence._internal.workflow.deterministic_event_loop import (
     fail_decision,
 )
 from cadence._internal.workflow.versioning import (
-    VERSION_MISMATCH_TOO_NEW,
+    VersionMismatchType,
     VersionMismatchError,
 )
 from cadence._internal.workflow.workflow_engine import WorkflowEngine
@@ -598,7 +598,7 @@ class TestWorkflowEngine:
             with pytest.raises(VersionMismatchError) as exc_info:
                 workflow_engine.process_decision(_start_events())
 
-        assert exc_info.value.mismatch_type == VERSION_MISMATCH_TOO_NEW
+        assert exc_info.value.mismatch_type == VersionMismatchType.TOO_NEW
         # The decision task handler reports it at its own level.
         assert not [
             r

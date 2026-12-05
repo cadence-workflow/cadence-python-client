@@ -18,9 +18,8 @@ from cadence._internal.workflow.statemachine.marker_state_machine import (
     marker_decision_id,
 )
 from cadence._internal.workflow.versioning import (
-    VERSION_MISMATCH_TOO_NEW,
-    VERSION_MISMATCH_TOO_OLD,
     VersionMismatchError,
+    VersionMismatchType,
     encode_version_marker_details,
 )
 from cadence.testing._workflow_environment import _InMemoryWorkflowContext
@@ -208,7 +207,7 @@ def test_get_version_too_new_raises_version_mismatch_error():
         context.get_version("change", DEFAULT_VERSION, 1)
 
     error = exc_info.value
-    assert error.mismatch_type == VERSION_MISMATCH_TOO_NEW
+    assert error.mismatch_type == VersionMismatchType.TOO_NEW
     assert (error.change_id, error.version) == ("change", 2)
     assert (error.min_supported, error.max_supported) == (DEFAULT_VERSION, 1)
     assert str(error) == (
@@ -223,7 +222,7 @@ def test_get_version_too_old_raises_version_mismatch_error():
     with pytest.raises(VersionMismatchError) as exc_info:
         context.get_version("change", 0, 1)
 
-    assert exc_info.value.mismatch_type == VERSION_MISMATCH_TOO_OLD
+    assert exc_info.value.mismatch_type == VersionMismatchType.TOO_OLD
     assert exc_info.value.version == DEFAULT_VERSION
 
 

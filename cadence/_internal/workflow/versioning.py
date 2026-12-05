@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from enum import Enum
 from typing import cast
 
 from msgspec import DecodeError, json
@@ -51,19 +52,21 @@ def validate_version_arguments(
         raise ValueError("min_supported must not be greater than max_supported")
 
 
-# Values of the VersionMismatchType metric and log tag.
-VERSION_MISMATCH_TOO_NEW = "toonew"
-"""The version is newer than this worker's code supports.
+class VersionMismatchType(str, Enum):
+    """Why a get_version call was outside the supported range.
 
-Expected during a rolling deployment, when an old worker replays a workflow that
-a newer worker has already moved to a higher version. It resolves itself once an
-upgraded worker picks up the decision task.
-"""
-VERSION_MISMATCH_TOO_OLD = "tooold"
-"""The workflow code dropped support for a version that is still in use.
+    The value is used as the VersionMismatchType metric and log tag.
+    """
 
-This is a bug in the workflow code.
-"""
+    # The version is newer than this worker's code supports. Expected during a
+    # rolling deployment, when an old worker replays a workflow that a newer
+    # worker has already moved to a higher version. It resolves itself once an
+    # upgraded worker picks up the decision task.
+    TOO_NEW = "toonew"
+
+    # The workflow code dropped support for a version that is still in use.
+    # This is a bug in the workflow code.
+    TOO_OLD = "tooold"
 
 
 class VersionMismatchError(FatalDecisionError):
@@ -91,9 +94,9 @@ class VersionMismatchError(FatalDecisionError):
         self.min_supported = min_supported
         self.max_supported = max_supported
         self.mismatch_type = (
-            VERSION_MISMATCH_TOO_NEW
+            VersionMismatchType.TOO_NEW
             if version > max_supported
-            else VERSION_MISMATCH_TOO_OLD
+            else VersionMismatchType.TOO_OLD
         )
 
 

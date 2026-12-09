@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import (
     Any,
     Callable,
@@ -151,6 +151,31 @@ def upsert_search_attributes(
             "workflow versioning"
         )
     WorkflowContext.get().upsert_search_attributes(attributes)
+
+
+def now() -> datetime:
+    """Return the current workflow time as a timezone-aware ``datetime`` in UTC.
+
+    Use ``.astimezone()`` to convert it to another zone. It corresponds to the
+    time when the current decision task was started, and is the same when the
+    decision task is replayed. Workflows must use this instead of
+    ``datetime.now()`` or ``time.time()`` to guarantee determinism.
+
+    Because the time is stable for the duration of a decision task, it does not
+    advance while workflow code runs without blocking::
+
+        before = workflow.now()
+        something_computationally_expensive()  # no awaits
+        elapsed = workflow.now() - before  # timedelta(0)
+
+    It does advance across operations that wait for a new decision task, such
+    as activities, timers, and signals::
+
+        before = workflow.now()
+        await workflow.execute_activity(...)
+        elapsed = workflow.now() - before  # time until the next decision task started
+    """
+    return WorkflowContext.get().now()
 
 
 def is_cancel_requested() -> bool:

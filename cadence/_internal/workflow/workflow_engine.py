@@ -4,9 +4,11 @@ from contextlib import contextmanager
 from asyncio import CancelledError, InvalidStateError
 from dataclasses import dataclass
 from functools import singledispatchmethod
+from datetime import datetime
 from typing import Iterator, List, Mapping, Optional, Sequence
 
 from cadence._internal.context import extract_headers, set_header_from_dict
+from cadence._internal.workflow.clock import WorkflowClock
 from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence._internal.workflow.decision_events_iterator import DecisionEventsIterator
 from cadence._internal.workflow.deterministic_event_loop import (
@@ -70,7 +72,8 @@ class WorkflowEngine(WorkflowContext):
         headers: Mapping[str, bytes] | None = None,
         workflow_interceptor_factory: WorkflowInterceptorFactory | None = None,
     ):
-        self._event_loop = DeterministicEventLoop()
+        self._clock = WorkflowClock()
+        self._event_loop = DeterministicEventLoop(self._clock)
         self._decision_manager = DecisionManager(self._event_loop)
         self._workflow_definition = workflow_definition
         self._workflow_instance = WorkflowInstance(
@@ -94,6 +97,9 @@ class WorkflowEngine(WorkflowContext):
 
     def data_converter(self) -> DataConverter:
         return self.info().data_converter
+
+    def now(self) -> datetime:
+        return self._clock.now()
 
     def is_cancel_requested(self) -> bool:
         return self._cancellation_info is not None
@@ -189,6 +195,7 @@ class WorkflowEngine(WorkflowContext):
                 },
             )
 
+            self._clock.advance_to(decision_events.replay_current_time)
             with self._decision_manager.track_nondeterminism(
                 decision_events.replay, decision_events.output
             ):

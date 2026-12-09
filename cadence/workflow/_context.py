@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from typing import (
     Any,
     Type,
@@ -50,6 +51,11 @@ class WorkflowContext(WorkflowInterceptor, ABC):
 
     @abstractmethod
     def data_converter(self) -> DataConverter: ...
+
+    @abstractmethod
+    def now(self) -> datetime:
+        """Return the current workflow time in UTC. See :func:`cadence.workflow.now`."""
+        ...
 
     @abstractmethod
     def is_cancel_requested(self) -> bool: ...

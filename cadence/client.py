@@ -76,8 +76,8 @@ from cadence.metrics.constants import (
 from cadence.workflow import (
     ActiveClusterSelectionPolicy,
     RetryPolicy,
-    WorkflowContext,
     WorkflowDefinition,
+    WorkflowInterceptor,
     WorkflowInterceptorFactory,
 )
 
@@ -185,8 +185,8 @@ class ClientOptions(TypedDict, total=False):
     workflow_interceptor_factory: WorkflowInterceptorFactory
 
 
-def _identity(ctx: WorkflowContext) -> WorkflowContext:
-    return ctx
+def _identity(next: WorkflowInterceptor) -> WorkflowInterceptor:
+    return next
 
 
 _DEFAULT_OPTIONS: ClientOptions = {

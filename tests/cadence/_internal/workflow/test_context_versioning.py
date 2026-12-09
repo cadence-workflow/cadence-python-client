@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from cadence._internal.workflow.context import Context, _activate_workflow_context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence._internal.workflow.deterministic_event_loop import (
     DeterministicEventLoop,
     FatalDecisionError,
@@ -30,7 +30,6 @@ from cadence.workflow import (
     CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE,
     DEFAULT_VERSION,
     WorkflowInfo,
-    get_version,
     upsert_search_attributes,
 )
 
@@ -46,11 +45,9 @@ def _info() -> WorkflowInfo:
     )
 
 
-def _context(*, replay: bool = False) -> tuple[Context, DecisionManager]:
+def _context() -> tuple[DecisionInterceptor, DecisionManager]:
     manager = DecisionManager(MagicMock())
-    context = Context(_info(), manager)
-    context.set_replay_mode(replay)
-    return context, manager
+    return DecisionInterceptor(_info(), manager, ()), manager
 
 
 def _version_machine(manager: DecisionManager, change_id: str) -> MarkerStateMachine:
@@ -108,7 +105,6 @@ def test_repeated_get_version_reads_the_same_state_machine():
     for _ in range(3):
         assert context.get_version("change", DEFAULT_VERSION, 2) == 2
 
-    assert context._change_versions == {"change": 2}
     assert [decision_id.id for decision_id in manager.state_machines] == [
         "Version_change",
         "0",
@@ -149,23 +145,25 @@ def test_get_version_upserts_all_change_versions_newest_first():
 
 
 def test_get_version_old_replay_without_marker_returns_default_and_emits_nothing():
-    context, manager = _context(replay=True)
+    context, manager = _context()
 
-    assert context.get_version("change", DEFAULT_VERSION, 1) == DEFAULT_VERSION
+    with manager.track_nondeterminism(True, []):
+        assert context.get_version("change", DEFAULT_VERSION, 1) == DEFAULT_VERSION
     assert manager.collect_pending_decisions() == []
 
 
 def test_get_version_markerless_replay_rejects_an_unsupported_default_version():
-    context, manager = _context(replay=True)
+    context, manager = _context()
 
     with pytest.raises(FatalDecisionError, match="version -1"):
-        context.get_version("change", 0, 1)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", 0, 1)
 
     assert manager.collect_pending_decisions() == []
 
 
 def test_get_version_recorded_version_is_revalidated():
-    context, manager = _context(replay=True)
+    context, manager = _context()
     _load_version_marker(
         manager,
         history.HistoryEvent(
@@ -180,14 +178,16 @@ def test_get_version_recorded_version_is_revalidated():
         ),
     )
 
-    assert context.get_version("change", 1, 3) == 2
+    with manager.track_nondeterminism(True, []):
+        assert context.get_version("change", 1, 3) == 2
 
     with pytest.raises(FatalDecisionError, match="version 2"):
-        context.get_version("change", 3, 4)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", 3, 4)
 
 
 def test_get_version_too_new_raises_version_mismatch_error():
-    context, manager = _context(replay=True)
+    context, manager = _context()
     _load_version_marker(
         manager,
         history.HistoryEvent(
@@ -204,7 +204,8 @@ def test_get_version_too_new_raises_version_mismatch_error():
 
     # A newer worker recorded version 2; this code only supports up to 1.
     with pytest.raises(VersionMismatchError) as exc_info:
-        context.get_version("change", DEFAULT_VERSION, 1)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", DEFAULT_VERSION, 1)
 
     error = exc_info.value
     assert error.mismatch_type == VersionMismatchType.TOO_NEW
@@ -216,11 +217,12 @@ def test_get_version_too_new_raises_version_mismatch_error():
 
 
 def test_get_version_too_old_raises_version_mismatch_error():
-    context, manager = _context(replay=True)
+    context, manager = _context()
 
     # No marker in history, so replay sees DEFAULT_VERSION, below min_supported.
     with pytest.raises(VersionMismatchError) as exc_info:
-        context.get_version("change", 0, 1)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", 0, 1)
 
     assert exc_info.value.mismatch_type == VersionMismatchType.TOO_OLD
     assert exc_info.value.version == DEFAULT_VERSION
@@ -263,7 +265,7 @@ def test_get_version_validates_arguments(change_id: str, minimum: int, maximum: 
 
 
 def test_get_version_malformed_recorded_marker_is_a_fatal_decision_error():
-    context, manager = _context(replay=True)
+    context, manager = _context()
     _load_version_marker(
         manager,
         history.HistoryEvent(
@@ -279,7 +281,8 @@ def test_get_version_malformed_recorded_marker_is_a_fatal_decision_error():
     )
 
     with pytest.raises(FatalDecisionError, match="Unable to decode Version marker"):
-        context.get_version("change", 1, 2)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", 1, 2)
 
 
 @pytest.mark.parametrize(
@@ -294,7 +297,7 @@ def test_get_version_malformed_recorded_marker_is_a_fatal_decision_error():
 def test_get_version_rejects_invalid_default_converter_marker_details(
     details: Payload,
 ):
-    context, manager = _context(replay=True)
+    context, manager = _context()
     _load_version_marker(
         manager,
         history.HistoryEvent(
@@ -310,7 +313,8 @@ def test_get_version_rejects_invalid_default_converter_marker_details(
     )
 
     with pytest.raises(FatalDecisionError):
-        context.get_version("change", 1, 2)
+        with manager.track_nondeterminism(True, []):
+            context.get_version("change", 1, 2)
 
 
 def test_get_version_marker_codec_does_not_use_custom_data_converter():
@@ -328,8 +332,7 @@ def test_get_version_marker_codec_does_not_use_custom_data_converter():
     )
 
     live_manager = DecisionManager(MagicMock())
-    live_context = Context(custom_info, live_manager)
-    live_context.set_replay_mode(False)
+    live_context = DecisionInterceptor(custom_info, live_manager, ())
 
     assert live_context.get_version("change", DEFAULT_VERSION, 3) == 3
 
@@ -348,7 +351,7 @@ def test_get_version_marker_codec_does_not_use_custom_data_converter():
             ),
         ),
     )
-    replay_context = Context(
+    replay_context = DecisionInterceptor(
         WorkflowInfo(
             workflow_type=info.workflow_type,
             workflow_domain=info.workflow_domain,
@@ -358,10 +361,10 @@ def test_get_version_marker_codec_does_not_use_custom_data_converter():
             data_converter=converter,
         ),
         replay_manager,
+        (),
     )
-    replay_context.set_replay_mode(True)
-
-    assert replay_context.get_version("change", 1, 3) == 3
+    with replay_manager.track_nondeterminism(True, []):
+        assert replay_context.get_version("change", 1, 3) == 3
     converter.to_data.assert_not_called()
     converter.from_data.assert_not_called()
 
@@ -403,11 +406,10 @@ def test_in_memory_context_rejects_unserializable_search_attributes():
 def test_in_memory_context_rejects_reserved_change_version_search_attribute():
     context = _InMemoryWorkflowContext(MagicMock(), _info())
 
-    with _activate_workflow_context(context):
-        with pytest.raises(ValueError, match="reserved for workflow versioning"):
-            upsert_search_attributes(
-                {CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-1"]}
-            )
+    with pytest.raises(ValueError, match="reserved for workflow versioning"):
+        upsert_search_attributes(
+            {CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-1"]}
+        )
 
     assert context.info().search_attributes is None
 
@@ -436,13 +438,6 @@ def test_in_memory_context_requires_a_non_empty_string_change_id(change_id: obje
 
     with pytest.raises(ValueError, match="non-empty str"):
         context.get_version(change_id, 1, 2)  # type: ignore[arg-type]
-
-
-def test_public_get_version_dispatches_through_context():
-    context, _ = _context()
-
-    with _activate_workflow_context(context):
-        assert get_version("change", DEFAULT_VERSION, 2) == 2
 
 
 async def test_version_marker_has_stable_id_header_and_does_not_consume_sequence():
@@ -474,8 +469,7 @@ async def test_replay_preloads_python_version_marker_and_completes_its_state_mac
             header=Header(fields={MARKER_HEADER_KEY: encode_marker_header("change")}),
         ),
     )
-    context = Context(_info(), manager)
-    context.set_replay_mode(True)
+    context = DecisionInterceptor(_info(), manager, ())
 
     with manager.track_nondeterminism(True, [marker_event]):
         assert context.get_version("change", 1, 3) == 2
@@ -495,8 +489,7 @@ async def test_replay_does_not_recreate_consumed_version_marker_in_later_batch()
             header=Header(fields={MARKER_HEADER_KEY: encode_marker_header("change")}),
         ),
     )
-    context = Context(_info(), manager)
-    context.set_replay_mode(True)
+    context = DecisionInterceptor(_info(), manager, ())
 
     with manager.track_nondeterminism(True, [marker_event]):
         manager.handle_history_event(marker_event)
@@ -511,8 +504,7 @@ async def test_replay_does_not_recreate_consumed_version_marker_in_later_batch()
 
 async def test_markerless_replay_default_is_replaced_by_later_version_marker():
     manager = DecisionManager(DeterministicEventLoop())
-    context = Context(_info(), manager)
-    context.set_replay_mode(True)
+    context = DecisionInterceptor(_info(), manager, ())
     details = DefaultDataConverter().to_data([2])
     marker_event = history.HistoryEvent(
         event_id=1,
@@ -591,8 +583,7 @@ async def test_version_markers_coexist_with_existing_markers_without_shifting_id
             header=Header(fields={MARKER_HEADER_KEY: encode_marker_header("0")}),
         ),
     )
-    context = Context(_info(), manager)
-    context.set_replay_mode(True)
+    context = DecisionInterceptor(_info(), manager, ())
     side_effect = decision.RecordMarkerDecisionAttributes(
         marker_name="SideEffect", details=Payload(data=b"new-value")
     )
@@ -611,8 +602,7 @@ async def test_version_markers_coexist_with_existing_markers_without_shifting_id
 
 async def test_replay_ignores_foreign_version_marker_format():
     manager = DecisionManager(DeterministicEventLoop())
-    context = Context(_info(), manager)
-    context.set_replay_mode(True)
+    context = DecisionInterceptor(_info(), manager, ())
     foreign_marker = history.HistoryEvent(
         event_id=1,
         marker_recorded_event_attributes=history.MarkerRecordedEventAttributes(

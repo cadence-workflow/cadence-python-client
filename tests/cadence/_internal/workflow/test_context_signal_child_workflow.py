@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cadence._internal.workflow.context import Context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence.api.v1.decision_pb2 import (
     SignalExternalWorkflowExecutionDecisionAttributes,
 )
@@ -12,7 +12,7 @@ from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import WorkflowInfo
 
 
-def _make_ctx() -> tuple[Context, MagicMock]:
+def _make_ctx() -> tuple[DecisionInterceptor, MagicMock]:
     dm = MagicMock()
     dc = DefaultDataConverter()
     info = WorkflowInfo(
@@ -23,7 +23,7 @@ def _make_ctx() -> tuple[Context, MagicMock]:
         workflow_task_list="tl",
         data_converter=dc,
     )
-    ctx = Context(info, dm)
+    ctx = DecisionInterceptor(info, dm, ())
     return ctx, dm
 
 

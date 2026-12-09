@@ -540,6 +540,10 @@ class DecisionManager:
             state.updates[access_count] = details
 
     # ---- Non-determinism ----
+    def is_replaying(self) -> bool:
+        """Whether the decision being processed is replayed from history."""
+        return self._replaying
+
     @contextmanager
     def track_nondeterminism(
         self, replaying: bool, outcomes: List[history.HistoryEvent]

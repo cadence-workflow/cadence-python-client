@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from cadence._internal.workflow.context import Context, _activate_workflow_context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence._internal.workflow.search_attributes import search_attributes_to_proto
 from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import (
@@ -12,7 +12,7 @@ from cadence.workflow import (
 )
 
 
-def _make_ctx() -> tuple[Context, MagicMock]:
+def _make_ctx() -> tuple[DecisionInterceptor, MagicMock]:
     dm = MagicMock()
     info = WorkflowInfo(
         workflow_type="Wf",
@@ -22,12 +22,12 @@ def _make_ctx() -> tuple[Context, MagicMock]:
         workflow_task_list="tl",
         data_converter=DefaultDataConverter(),
     )
-    return Context(info, dm), dm
+    return DecisionInterceptor(info, dm, ()), dm
 
 
 def test_upsert_search_attributes_emits_decision():
     ctx, dm = _make_ctx()
-    ctx.set_replay_mode(False)
+    dm.is_replaying.return_value = False
 
     ctx.upsert_search_attributes({"CustomIntField": 1, "CustomBoolField": True})
 
@@ -64,18 +64,17 @@ def test_upsert_search_attributes_rejects_empty():
 def test_upsert_search_attributes_rejects_reserved_change_version():
     ctx, dm = _make_ctx()
 
-    with _activate_workflow_context(ctx):
-        with pytest.raises(ValueError, match="reserved for workflow versioning"):
-            upsert_search_attributes(
-                {CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-1"]}
-            )
+    with pytest.raises(ValueError, match="reserved for workflow versioning"):
+        upsert_search_attributes(
+            {CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-1"]}
+        )
 
     dm.upsert_search_attributes.assert_not_called()
 
 
 def test_upsert_search_attributes_is_noop_on_replay():
     ctx, dm = _make_ctx()
-    ctx.set_replay_mode(True)
+    dm.is_replaying.return_value = True
 
     ctx.upsert_search_attributes(
         {"CustomIntField": 1, "CustomKeywordField": ["a", "b"]}

@@ -1,12 +1,13 @@
 import asyncio
 from datetime import timedelta
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from google.protobuf.duration_pb2 import Duration
 
 from cadence._internal.workflow.child_workflow_future import ChildWorkflowFutureImpl
-from cadence._internal.workflow.context import Context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence.api.v1 import workflow_pb2
 from cadence.api.v1.common_pb2 import WorkflowExecution, WorkflowType
 from cadence.api.v1.decision_pb2 import StartChildWorkflowExecutionDecisionAttributes
@@ -16,7 +17,7 @@ from cadence.error import ChildWorkflowExecutionFailed
 from cadence.workflow import WorkflowInfo
 
 
-def _make_ctx(run_id: str = "rid") -> tuple[Context, MagicMock]:
+def _make_ctx(run_id: str = "rid") -> tuple[DecisionInterceptor, MagicMock]:
     dm = MagicMock()
     dc = DefaultDataConverter()
     info = WorkflowInfo(
@@ -27,8 +28,15 @@ def _make_ctx(run_id: str = "rid") -> tuple[Context, MagicMock]:
         workflow_task_list="tl",
         data_converter=dc,
     )
-    ctx = Context(info, dm)
+    ctx = DecisionInterceptor(info, dm, ())
     return ctx, dm
+
+
+async def _execute_child_workflow(
+    ctx: DecisionInterceptor, *args: Any, **kwargs: Any
+) -> Any:
+    future = await ctx.start_child_workflow(*args, **kwargs)
+    return await future
 
 
 def _setup_schedule_mock(
@@ -72,7 +80,8 @@ async def test_execute_child_workflow_basic():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    result = await ctx.execute_child_workflow(
+    result = await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         "arg1",
@@ -98,9 +107,10 @@ async def test_execute_child_workflow_basic():
 async def test_execute_child_workflow_with_memo():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
-    dc = ctx.data_converter()
+    dc = ctx.info().data_converter
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=10),
@@ -120,7 +130,8 @@ async def test_execute_child_workflow_auto_generates_workflow_id():
     ctx, dm = _make_ctx(run_id="test-run-id")
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=5),
@@ -140,7 +151,8 @@ async def test_execute_child_workflow_uses_provided_workflow_id():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         workflow_id="my-child-1",
@@ -160,7 +172,7 @@ async def test_execute_child_workflow_raises_without_execution_timeout():
     with pytest.raises(
         ValueError, match="execution_start_to_close_timeout is required"
     ):
-        await ctx.execute_child_workflow("ChildWf", str)
+        await _execute_child_workflow(ctx, "ChildWf", str)
 
 
 @pytest.mark.asyncio
@@ -173,7 +185,8 @@ async def test_execute_child_workflow_raises_for_invalid_execution_timeout(
     with pytest.raises(
         ValueError, match="execution_start_to_close_timeout must be greater than 0"
     ):
-        await ctx.execute_child_workflow(
+        await _execute_child_workflow(
+            ctx,
             "ChildWf",
             str,
             execution_start_to_close_timeout=timeout,
@@ -190,7 +203,8 @@ async def test_execute_child_workflow_raises_for_invalid_task_timeout(
     with pytest.raises(
         ValueError, match="task_start_to_close_timeout must be greater than 0"
     ):
-        await ctx.execute_child_workflow(
+        await _execute_child_workflow(
+            ctx,
             "ChildWf",
             str,
             execution_start_to_close_timeout=timedelta(minutes=5),
@@ -206,7 +220,8 @@ async def test_execute_child_workflow_raises_for_invalid_workflow_id_reuse_polic
         ValueError,
         match="workflow_id_reuse_policy cannot be WORKFLOW_ID_REUSE_POLICY_INVALID",
     ):
-        await ctx.execute_child_workflow(
+        await _execute_child_workflow(
+            ctx,
             "ChildWf",
             str,
             execution_start_to_close_timeout=timedelta(minutes=5),
@@ -219,7 +234,8 @@ async def test_execute_child_workflow_default_values():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=5),
@@ -241,7 +257,8 @@ async def test_execute_child_workflow_custom_options():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=5),
@@ -265,7 +282,8 @@ async def test_execute_child_workflow_retry_policy():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=5),
@@ -291,7 +309,8 @@ async def test_execute_child_workflow_deserializes_result():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm, result_value=42)
 
-    result = await ctx.execute_child_workflow(
+    result = await _execute_child_workflow(
+        ctx,
         "ChildWf",
         int,
         execution_start_to_close_timeout=timedelta(minutes=5),
@@ -308,7 +327,8 @@ async def test_execute_child_workflow_propagates_errors():
     _setup_schedule_mock_error(dm, failure)
 
     with pytest.raises(ChildWorkflowExecutionFailed, match="child failed"):
-        await ctx.execute_child_workflow(
+        await _execute_child_workflow(
+            ctx,
             "ChildWf",
             str,
             execution_start_to_close_timeout=timedelta(minutes=5),
@@ -320,7 +340,8 @@ async def test_execute_child_workflow_cron_schedule():
     ctx, dm = _make_ctx()
     _setup_schedule_mock(dm)
 
-    await ctx.execute_child_workflow(
+    await _execute_child_workflow(
+        ctx,
         "ChildWf",
         str,
         execution_start_to_close_timeout=timedelta(minutes=5),

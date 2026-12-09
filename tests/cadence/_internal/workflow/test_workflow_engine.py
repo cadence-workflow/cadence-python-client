@@ -41,7 +41,6 @@ from cadence import workflow
 from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import (
     SearchAttributeType,
-    WorkflowContext,
     WorkflowDefinition,
     WorkflowDefinitionOptions,
     WorkflowInfo,
@@ -188,8 +187,8 @@ class ScheduleAfterFatalWorkflow:
 
 
 class RewritingUpsertInterceptor(WorkflowInterceptor):
-    def __init__(self, delegate: WorkflowContext) -> None:
-        super().__init__(delegate)
+    def __init__(self, next: WorkflowInterceptor) -> None:
+        super().__init__(next)
         self.calls: list[Mapping[str, Any]] = []
 
     def upsert_search_attributes(
@@ -536,32 +535,13 @@ class TestWorkflowEngine:
             0
         ].upsert_workflow_search_attributes_decision_attributes.search_attributes.indexed_fields
         assert indexed["CustomIntField"].data == b"1"
-        assert workflow_engine._context.info().search_attributes == {
-            "CustomIntField": 1
-        }
-
-    def test_interceptor_factory_receives_engine_context(self):
-        received: list[WorkflowContext] = []
-
-        def factory(ctx: WorkflowContext) -> WorkflowContext:
-            received.append(ctx)
-            return ctx
-
-        workflow_engine = create_workflow_engine(
-            WorkflowDefinition.wrap(
-                UpsertThenWaitWorkflow,
-                WorkflowDefinitionOptions(name="upsert_then_wait"),
-            ),
-            factory,
-        )
-
-        assert received == [workflow_engine._context]
+        assert workflow_engine.info().search_attributes == {"CustomIntField": 1}
 
     def test_interceptor_wraps_workflow_calls(self):
         interceptors: list[RewritingUpsertInterceptor] = []
 
-        def factory(ctx: WorkflowContext) -> WorkflowContext:
-            interceptors.append(RewritingUpsertInterceptor(ctx))
+        def factory(next: WorkflowInterceptor) -> WorkflowInterceptor:
+            interceptors.append(RewritingUpsertInterceptor(next))
             return interceptors[-1]
 
         workflow_engine = create_workflow_engine(

@@ -109,6 +109,25 @@ class NowWorkflow:
 
 
 @registry.workflow
+class AsyncioSleepWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        await asyncio.sleep(3600)
+        return "done"
+
+
+@registry.workflow
+class AsyncioTimeoutWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            await asyncio.wait_for(workflow.wait_condition(lambda: False), 3600)
+            return "completed"
+        except TimeoutError:
+            return "timed out"
+
+
+@registry.workflow
 class SequentialTimerWorkflow:
     @workflow.run
     async def run(self) -> str:
@@ -438,6 +457,22 @@ async def test_now_follows_virtual_clock():
 
 
 @pytest.mark.asyncio
+async def test_asyncio_sleep_advances_virtual_clock(env: TestWorkflowEnvironment):
+    before = env.now()
+    await env.client.start_workflow("AsyncioSleepWorkflow", task_list="tl")
+    assert env.get_workflow_result(str) == "done"
+    assert env.now() - before == timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_asyncio_timeout_fires(env: TestWorkflowEnvironment):
+    before = env.now()
+    await env.client.start_workflow("AsyncioTimeoutWorkflow", task_list="tl")
+    assert env.get_workflow_result(str) == "timed out"
+    assert env.now() - before == timedelta(hours=1)
+
+
+@pytest.mark.asyncio
 async def test_sequential_timers_sum(env: TestWorkflowEnvironment):
     before = env.now()
     await env.client.start_workflow("SequentialTimerWorkflow", task_list="tl")
@@ -512,3 +547,7 @@ async def test_workflow_interceptor_intercepts_timers():
         await env.client.start_workflow("TimerWorkflow", task_list="tl")
         assert env.get_workflow_result(str) == "done"
         assert env.now() - before == timedelta(minutes=30)
+
+        await env.client.start_workflow("AsyncioSleepWorkflow", task_list="tl")
+        assert env.get_workflow_result(str) == "done"
+        assert env.now() - before == timedelta(minutes=60)

@@ -42,11 +42,13 @@ class BaseDefinition(ABC, Generic[P, R]):
         wrapped: Callable,
         strategy: ExecutionStrategy,
         signature: FnSignature,
+        enable_auto_heartbeat: bool = False,
     ):
         self._name = name
         self._wrapped = wrapped
         self._strategy = strategy
         self._signature = signature
+        self._enable_auto_heartbeat = enable_auto_heartbeat
         self._execution_options = ActivityOptions()
 
     @property
@@ -64,6 +66,10 @@ class BaseDefinition(ABC, Generic[P, R]):
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def enable_auto_heartbeat(self) -> bool:
+        return self._enable_auto_heartbeat
 
     @abc.abstractmethod
     def clone(self) -> Self: ...
@@ -96,8 +102,15 @@ class SyncImpl(BaseDefinition[P, R]):
         wrapped: Callable[P, R],
         name: str,
         signature: FnSignature,
+        enable_auto_heartbeat: bool = False,
     ):
-        super().__init__(name, wrapped, ExecutionStrategy.THREAD_POOL, signature)
+        super().__init__(
+            name,
+            wrapped,
+            ExecutionStrategy.THREAD_POOL,
+            signature,
+            enable_auto_heartbeat,
+        )
         update_wrapper(self, wrapped)
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -108,7 +121,9 @@ class SyncImpl(BaseDefinition[P, R]):
         return self._wrapped(*args, **kwargs)  # type: ignore
 
     def clone(self) -> "SyncImpl[P, R]":
-        return SyncImpl[P, R](self._wrapped, self._name, self._signature)
+        return SyncImpl[P, R](
+            self._wrapped, self._name, self._signature, self._enable_auto_heartbeat
+        )
 
 
 class SyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
@@ -117,8 +132,15 @@ class SyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         wrapped: Callable[Concatenate[T, P], R],
         name: str,
         signature: FnSignature,
+        enable_auto_heartbeat: bool = False,
     ):
-        super().__init__(name, wrapped, ExecutionStrategy.THREAD_POOL, signature)
+        super().__init__(
+            name,
+            wrapped,
+            ExecutionStrategy.THREAD_POOL,
+            signature,
+            enable_auto_heartbeat,
+        )
         update_wrapper(self, wrapped)
 
     @overload
@@ -129,7 +151,10 @@ class SyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         if instance is None:
             return self
         return SyncImpl[P, R](
-            partial(self._wrapped, instance), self.name, self._signature
+            partial(self._wrapped, instance),
+            self.name,
+            self._signature,
+            self._enable_auto_heartbeat,
         )
 
     def __call__(self, original_self: T, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -140,7 +165,9 @@ class SyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         return self._wrapped(original_self, *args, **kwargs)  # type: ignore
 
     def clone(self) -> "SyncMethodImpl[T, P, R]":
-        return SyncMethodImpl[T, P, R](self._wrapped, self._name, self._signature)
+        return SyncMethodImpl[T, P, R](
+            self._wrapped, self._name, self._signature, self._enable_auto_heartbeat
+        )
 
 
 class AsyncImpl(BaseDefinition[P, R]):
@@ -149,8 +176,11 @@ class AsyncImpl(BaseDefinition[P, R]):
         wrapped: Callable[P, Awaitable[R]],
         name: str,
         signature: FnSignature,
+        enable_auto_heartbeat: bool = False,
     ):
-        super().__init__(name, wrapped, ExecutionStrategy.ASYNC, signature)
+        super().__init__(
+            name, wrapped, ExecutionStrategy.ASYNC, signature, enable_auto_heartbeat
+        )
         update_wrapper(self, wrapped)
         if sys.version_info >= (3, 12):
             """
@@ -166,7 +196,9 @@ class AsyncImpl(BaseDefinition[P, R]):
         return await self._wrapped(*args, **kwargs)  # type: ignore
 
     def clone(self) -> "AsyncImpl[P, R]":
-        return AsyncImpl[P, R](self._wrapped, self._name, self._signature)
+        return AsyncImpl[P, R](
+            self._wrapped, self._name, self._signature, self._enable_auto_heartbeat
+        )
 
 
 class AsyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
@@ -175,8 +207,11 @@ class AsyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         wrapped: Callable[Concatenate[T, P], Awaitable[R]],
         name: str,
         signature: FnSignature,
+        enable_auto_heartbeat: bool = False,
     ):
-        super().__init__(name, wrapped, ExecutionStrategy.ASYNC, signature)
+        super().__init__(
+            name, wrapped, ExecutionStrategy.ASYNC, signature, enable_auto_heartbeat
+        )
         update_wrapper(self, wrapped)
         if sys.version_info >= (3, 12):
             """
@@ -194,7 +229,10 @@ class AsyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         if instance is None:
             return self
         return AsyncImpl[P, R](
-            partial(self._wrapped, instance), self.name, self._signature
+            partial(self._wrapped, instance),
+            self.name,
+            self._signature,
+            self._enable_auto_heartbeat,
         )
 
     async def __call__(self, original_self: T, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -203,4 +241,6 @@ class AsyncMethodImpl(BaseDefinition[P, R], Generic[T, P, R]):
         return await self._wrapped(original_self, *args, **kwargs)  # type: ignore
 
     def clone(self) -> "AsyncMethodImpl[T, P, R]":
-        return AsyncMethodImpl[T, P, R](self._wrapped, self._name, self._signature)
+        return AsyncMethodImpl[T, P, R](
+            self._wrapped, self._name, self._signature, self._enable_auto_heartbeat
+        )

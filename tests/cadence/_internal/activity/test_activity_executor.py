@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from datetime import timedelta, datetime
 from unittest.mock import Mock, AsyncMock, PropertyMock
@@ -429,6 +430,7 @@ def fake_task(
     activity_type: str,
     input_json: str,
     heartbeat_details: str = "",
+    heartbeat_timeout: timedelta = timedelta(seconds=1),
 ) -> PollForActivityTaskResponse:
     return PollForActivityTaskResponse(
         task_token=b"task_token",
@@ -442,7 +444,7 @@ def fake_task(
         activity_type=ActivityType(name=activity_type),
         input=Payload(data=input_json.encode()),
         attempt=1,
-        heartbeat_timeout=from_timedelta(timedelta(seconds=1)),
+        heartbeat_timeout=from_timedelta(heartbeat_timeout),
         scheduled_time=from_datetime(datetime(2020, 1, 2, 3)),
         started_time=from_datetime(datetime(2020, 1, 2, 4)),
         start_to_close_timeout=from_timedelta(timedelta(seconds=2)),
@@ -550,6 +552,50 @@ async def test_activity_async_cancellation(client):
         )
     )
     worker_stub.RespondActivityTaskCompleted.assert_not_called()
+    worker_stub.RespondActivityTaskFailed.assert_not_called()
+
+
+async def test_activity_async_cancellation_is_delivered_once(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    cleaning_up = asyncio.Event()
+
+    async def record_heartbeat(request):
+        if request.details == Payload(data=b'"second"'):
+            await asyncio.wait_for(cleaning_up.wait(), timeout=5)
+        return RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type")
+    async def activity_fn():
+        activity.heartbeat("first")
+        activity.heartbeat("second")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cleaning_up.set()
+        # The heartbeat still in flight doesn't interrupt the cleanup
+        await asyncio.sleep(0.1)
+        return "cleaned up"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(fake_task("activity_type", ""))
+
+    assert worker_stub.RecordActivityTaskHeartbeat.call_count == 2
+    worker_stub.RespondActivityTaskCompleted.assert_called_once_with(
+        RespondActivityTaskCompletedRequest(
+            task_token=b"task_token",
+            result=Payload(data=b'"cleaned up"'),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCanceled.assert_not_called()
     worker_stub.RespondActivityTaskFailed.assert_not_called()
 
 
@@ -984,3 +1030,342 @@ async def test_heartbeat_details_recovery_across_attempts(client):
     )
 
     assert attempt_count == 2
+
+
+# Heartbeat timeout of the auto heartbeat tests, so that the activity is
+# heartbeated every 50ms
+_AUTO_HEARTBEAT_TIMEOUT = timedelta(milliseconds=100)
+
+
+async def test_activity_auto_heartbeat_async(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    heartbeat_received = asyncio.Event()
+
+    async def record_heartbeat(request):
+        heartbeat_received.set()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        await asyncio.wait_for(heartbeat_received.wait(), timeout=5)
+        return "success"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RecordActivityTaskHeartbeat.assert_called_with(
+        RecordActivityTaskHeartbeatRequest(
+            task_token=b"task_token",
+            details=Payload(),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCompleted.assert_called_once()
+
+
+async def test_activity_auto_heartbeat_sync(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    heartbeat_received = threading.Event()
+
+    async def record_heartbeat(request):
+        heartbeat_received.set()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    def activity_fn():
+        assert heartbeat_received.wait(timeout=5)
+        return "success"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RecordActivityTaskHeartbeat.assert_called_with(
+        RecordActivityTaskHeartbeatRequest(
+            task_token=b"task_token",
+            details=Payload(),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCompleted.assert_called_once()
+
+
+async def test_activity_auto_heartbeat_repeats_latest_details(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    heartbeats: list[RecordActivityTaskHeartbeatRequest] = []
+    auto_heartbeat_received = asyncio.Event()
+
+    async def record_heartbeat(request):
+        heartbeats.append(request)
+        if len(heartbeats) > 1:
+            auto_heartbeat_received.set()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        activity.heartbeat("progress", 50)
+        await asyncio.wait_for(auto_heartbeat_received.wait(), timeout=5)
+        return "success"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RespondActivityTaskCompleted.assert_called_once()
+    assert len(heartbeats) > 1
+    assert all(
+        heartbeat.details == Payload(data=b'"progress" 50') for heartbeat in heartbeats
+    )
+
+
+async def test_activity_auto_heartbeat_keeps_previous_attempt_details(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    heartbeat_received = asyncio.Event()
+
+    async def record_heartbeat(request):
+        heartbeat_received.set()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        await asyncio.wait_for(heartbeat_received.wait(), timeout=5)
+        return activity.heartbeat_details(str)
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task(
+            "activity_type",
+            "",
+            heartbeat_details='"checkpoint"',
+            heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT,
+        )
+    )
+
+    worker_stub.RecordActivityTaskHeartbeat.assert_called_with(
+        RecordActivityTaskHeartbeatRequest(
+            task_token=b"task_token",
+            details=Payload(data=b'"checkpoint"'),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCompleted.assert_called_once_with(
+        RespondActivityTaskCompletedRequest(
+            task_token=b"task_token",
+            result=Payload(data=b'["checkpoint"]'),
+            identity="identity",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "enable_auto_heartbeat, heartbeat_timeout",
+    [
+        pytest.param(False, _AUTO_HEARTBEAT_TIMEOUT, id="disabled"),
+        pytest.param(True, timedelta(0), id="no heartbeat timeout"),
+    ],
+)
+async def test_activity_without_auto_heartbeat(
+    client, enable_auto_heartbeat, heartbeat_timeout
+):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(
+        return_value=RecordActivityTaskHeartbeatResponse()
+    )
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=enable_auto_heartbeat)
+    async def activity_fn():
+        await asyncio.sleep(0.2)
+        return "success"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=heartbeat_timeout)
+    )
+
+    worker_stub.RecordActivityTaskHeartbeat.assert_not_called()
+    worker_stub.RespondActivityTaskCompleted.assert_called_once()
+
+
+async def test_activity_auto_heartbeat_stops_when_activity_completes(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    heartbeat_received = asyncio.Event()
+
+    async def record_heartbeat(request):
+        heartbeat_received.set()
+        return RecordActivityTaskHeartbeatResponse()
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        await asyncio.wait_for(heartbeat_received.wait(), timeout=5)
+        return "success"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+    heartbeat_count = worker_stub.RecordActivityTaskHeartbeat.call_count
+    await asyncio.sleep(0.2)
+
+    assert worker_stub.RecordActivityTaskHeartbeat.call_count == heartbeat_count
+    worker_stub.RespondActivityTaskCompleted.assert_called_once()
+
+
+async def test_activity_auto_heartbeat_cancellation_async(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCanceled = AsyncMock(
+        return_value=RespondActivityTaskCanceledResponse()
+    )
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(
+        return_value=RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+    )
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        await asyncio.sleep(5)
+        return "not cancelled"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RespondActivityTaskCanceled.assert_called_once_with(
+        RespondActivityTaskCanceledRequest(
+            task_token=b"task_token",
+            details=Payload(),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCompleted.assert_not_called()
+    worker_stub.RespondActivityTaskFailed.assert_not_called()
+
+
+async def test_activity_auto_heartbeat_cancellation_sync(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCanceled = AsyncMock(
+        return_value=RespondActivityTaskCanceledResponse()
+    )
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(
+        return_value=RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+    )
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    def activity_fn():
+        if activity.wait_for_cancelled(timeout=timedelta(seconds=5)):
+            raise ActivityCancelledError()
+        return "not cancelled"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RespondActivityTaskCanceled.assert_called_once_with(
+        RespondActivityTaskCanceledRequest(
+            task_token=b"task_token",
+            details=Payload(),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCompleted.assert_not_called()
+    worker_stub.RespondActivityTaskFailed.assert_not_called()
+
+
+async def test_activity_auto_heartbeat_continues_after_cancellation(client):
+    worker_stub = client.worker_stub
+    worker_stub.RespondActivityTaskCompleted = AsyncMock(
+        return_value=RespondActivityTaskCompletedResponse()
+    )
+    activity_cancelled = asyncio.Event()
+    heartbeats_after_cancellation = asyncio.Event()
+
+    async def record_heartbeat(request):
+        if activity_cancelled.is_set():
+            heartbeats_after_cancellation.set()
+        return RecordActivityTaskHeartbeatResponse(cancel_requested=True)
+
+    worker_stub.RecordActivityTaskHeartbeat = AsyncMock(side_effect=record_heartbeat)
+
+    reg = Registry()
+
+    @reg.activity(name="activity_type", enable_auto_heartbeat=True)
+    async def activity_fn():
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            activity_cancelled.set()
+        # Handling the cancellation isn't interrupted by the heartbeats that
+        # keep the activity alive in the meantime
+        await asyncio.wait_for(heartbeats_after_cancellation.wait(), timeout=5)
+        return "cleaned up"
+
+    executor = ActivityExecutor(client, "task_list", "identity", 1, reg.get_activity)
+
+    await executor.execute(
+        fake_task("activity_type", "", heartbeat_timeout=_AUTO_HEARTBEAT_TIMEOUT)
+    )
+
+    worker_stub.RespondActivityTaskCompleted.assert_called_once_with(
+        RespondActivityTaskCompletedRequest(
+            task_token=b"task_token",
+            result=Payload(data=b'"cleaned up"'),
+            identity="identity",
+        )
+    )
+    worker_stub.RespondActivityTaskCanceled.assert_not_called()

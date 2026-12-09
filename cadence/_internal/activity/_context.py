@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import contextvars
 import threading
+from collections.abc import AsyncIterator
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import timedelta
@@ -43,7 +45,8 @@ class _Context(ActivityContext):
             self._run_activity(params), context=contextvars.Context()
         )
         try:
-            return await self._activity_task
+            async with self._auto_heartbeat():
+                return await self._activity_task
         except asyncio.CancelledError as e:
             if self.is_cancelled():
                 raise
@@ -58,6 +61,29 @@ class _Context(ActivityContext):
         with self._activate():
             with extract_headers(self._context_propagators, self._headers):
                 return await self._activity_def.impl_fn(*params)
+
+    @contextlib.asynccontextmanager
+    async def _auto_heartbeat(self) -> AsyncIterator[None]:
+        """Heartbeat in the background while the activity runs, if enabled."""
+        interval = self._info.heartbeat_timeout / 2
+        if not self._activity_def.enable_auto_heartbeat or interval <= timedelta(0):
+            yield
+            return
+
+        task = asyncio.create_task(self._heartbeat_periodically(interval))
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _heartbeat_periodically(self, interval: timedelta) -> None:
+        while True:
+            await asyncio.sleep(interval.total_seconds())
+            # Keep heartbeating once cancellation is requested, so that the
+            # activity isn't timed out while it cleans up.
+            if await self._heartbeat_sender.resend_heartbeat():
+                self._deliver_cancellation()
 
     async def _wait_pending_heartbeats(self) -> None:
         tasks = self._pending_heartbeat_tasks()
@@ -98,12 +124,18 @@ class _Context(ActivityContext):
 
     def _cancel_if_requested(self, future: asyncio.Future[bool]) -> None:
         try:
-            if future.result() and self._activity_task is not None:
-                self._cancel_event.set()
-                self._activity_task.cancel()
+            if future.result():
+                self._deliver_cancellation()
         except Exception:
             # Heartbeat failure is already logged in _HeartbeatSender.send_heartbeat.
             pass
+
+    def _deliver_cancellation(self) -> None:
+        # Only deliver the request once, so that an activity cleaning up after
+        # cancellation isn't cancelled again by later heartbeats.
+        if self._activity_task is not None and not self.is_cancelled():
+            self._cancel_event.set()
+            self._activity_task.cancel()
 
     def heartbeat_details(self, *types: Type) -> list[Any]:
         return self._heartbeat_sender.get_details(*types)
@@ -148,7 +180,10 @@ class _SyncContext(_Context):
         params = self._to_params(payload)
         self._loop = asyncio.get_running_loop()
         try:
-            return await self._loop.run_in_executor(self._executor, self._run, params)
+            async with self._auto_heartbeat():
+                return await self._loop.run_in_executor(
+                    self._executor, self._run, params
+                )
         finally:
             await self._wait_pending_heartbeats()
 
@@ -173,9 +208,12 @@ class _SyncContext(_Context):
     def _sync_cancel_if_requested(self, future: ConcurrentFuture[bool]) -> None:
         try:
             if future.result():
-                self._sync_cancel_event.set()
+                self._deliver_cancellation()
         except Exception:
             pass
+
+    def _deliver_cancellation(self) -> None:
+        self._sync_cancel_event.set()
 
     def wait_for_cancelled(self, timeout: timedelta | None = None) -> bool:
         if timeout is None:

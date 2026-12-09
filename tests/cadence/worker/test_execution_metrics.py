@@ -1,6 +1,7 @@
 """Tests for decision task execution and workflow lifecycle metrics."""
 
 import asyncio
+import logging
 from datetime import timedelta
 from typing import cast
 import pytest
@@ -23,6 +24,7 @@ from cadence.api.v1.history_pb2 import (
     HistoryEvent,
     History,
 )
+from cadence.api.v1.query_pb2 import QUERY_RESULT_TYPE_FAILED
 from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
 from cadence import workflow
 from cadence.client import Client
@@ -35,9 +37,11 @@ from cadence.metrics.constants import (
     DECISION_RESPONSE_LATENCY,
     DECISION_TASK_COMPLETED_COUNTER,
     DECISION_TASK_PANIC_COUNTER,
+    DECISION_TASK_VERSION_MISMATCH_COUNTER,
     NON_DETERMINISTIC_ERROR,
     TAG_DOMAIN,
     TAG_TASK_LIST,
+    TAG_VERSION_MISMATCH_TYPE,
     TAG_WORKFLOW_TYPE,
     WORKFLOW_CANCELED_COUNTER,
     WORKFLOW_COMPLETED_COUNTER,
@@ -53,6 +57,7 @@ from cadence._internal.workflow.deterministic_event_loop import FatalDecisionErr
 from cadence._internal.workflow.statemachine.nondeterminism import (
     NonDeterminismError,
 )
+from cadence._internal.workflow.versioning import VersionMismatchError
 from cadence._internal.workflow.workflow_engine import (
     DecisionResult,
     _outcome_from_decision,
@@ -669,6 +674,227 @@ class TestNonDeterminismMetrics:
 
         _tagged(emitter).counter.assert_any_call(NON_DETERMINISTIC_ERROR)
         assert len(_non_deterministic_error_calls(emitter)) == 1
+
+
+# ---------------------------------------------------------------------------
+# DecisionTaskHandler: get_version mismatches
+# ---------------------------------------------------------------------------
+
+
+class TestVersionMismatchReporting:
+    async def _run_engine_failure(self, emitter: Mock, error: BaseException) -> None:
+        handler = _make_handler(emitter, _mock_registry())
+        task = _make_task()
+        with (
+            patch(
+                "cadence.worker._decision_task_handler.iterate_history_events",
+                return_value=_async_iter([_make_started_event()]),
+            ),
+            patch("cadence.worker._decision_task_handler.WorkflowEngine"),
+        ):
+            loop = asyncio.get_event_loop()
+            with patch.object(
+                loop, "run_in_executor", new=AsyncMock(side_effect=error)
+            ):
+                with pytest.raises(type(error)):
+                    await handler._handle_task_implementation(task)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "version, expected_type",
+        [(2, "toonew"), (0, "tooold")],
+    )
+    async def test_counts_a_version_mismatch_instead_of_a_panic(
+        self, version: int, expected_type: str
+    ):
+        emitter = _mock_emitter()
+
+        await self._run_engine_failure(
+            emitter, VersionMismatchError("change", version, 1, 1)
+        )
+
+        _tagged(emitter).counter.assert_any_call(
+            DECISION_TASK_VERSION_MISMATCH_COUNTER,
+            tags={TAG_VERSION_MISMATCH_TYPE: expected_type},
+        )
+        counter_names = [c.args[0] for c in _tagged(emitter).counter.call_args_list]
+        assert DECISION_TASK_PANIC_COUNTER not in counter_names
+        # The decision execution still failed, as in the Go client.
+        assert counter_names.count(DECISION_EXECUTION_FAILED_COUNTER) == 1
+
+    @pytest.mark.asyncio
+    async def test_other_fatal_errors_still_count_as_panics(self):
+        emitter = _mock_emitter()
+
+        await self._run_engine_failure(emitter, FatalDecisionError("fatal"))
+
+        counter_names = [c.args[0] for c in _tagged(emitter).counter.call_args_list]
+        assert DECISION_TASK_PANIC_COUNTER in counter_names
+        assert DECISION_EXECUTION_FAILED_COUNTER in counter_names
+        assert DECISION_TASK_VERSION_MISMATCH_COUNTER not in counter_names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "version, expected_level",
+        [(2, logging.WARNING), (0, logging.ERROR)],
+    )
+    async def test_logs_once_at_the_expected_level(
+        self, caplog, version: int, expected_level: int
+    ):
+        handler = _make_handler(_mock_emitter(), _mock_registry())
+        error = VersionMismatchError("change", version, 1, 1)
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(
+                handler,
+                "_handle_task_implementation",
+                new=AsyncMock(side_effect=error),
+            ),
+        ):
+            await handler.handle_task(_make_task())
+
+        mismatches = [
+            r for r in caplog.records if r.getMessage() == "Workflow version mismatch."
+        ]
+        assert len(mismatches) == 1
+        record = mismatches[0]
+        assert record.levelno == expected_level
+        # The traceback shows which get_version call failed.
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert record.error_type == "VersionMismatchError"
+        assert record.version_mismatch_type == error.mismatch_type.value
+        assert record.is_query_task is False
+        assert not [
+            r
+            for r in caplog.records
+            if r.getMessage() == "Decision task processing failure"
+        ]
+        # The decision task still fails, so it is retried.
+        handler._client.worker_stub.RespondDecisionTaskFailed.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "version, expected_level",
+        [(2, logging.WARNING), (0, logging.ERROR)],
+    )
+    async def test_query_task_logs_once_and_fails_the_query(
+        self, caplog, version: int, expected_level: int
+    ):
+        handler = _make_handler(_mock_emitter(), _mock_registry())
+        error = VersionMismatchError("change", version, 1, 1)
+        task = _make_task(with_query=True)
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(
+                handler,
+                "_handle_task_implementation",
+                new=AsyncMock(side_effect=error),
+            ),
+        ):
+            await handler.handle_task(task)
+
+        mismatches = [
+            r for r in caplog.records if r.getMessage() == "Workflow version mismatch."
+        ]
+        assert len(mismatches) == 1
+        assert mismatches[0].levelno == expected_level
+        assert mismatches[0].is_query_task is True
+        assert not [
+            r
+            for r in caplog.records
+            if r.getMessage() == "Decision task processing failure"
+        ]
+
+        stub = handler._client.worker_stub
+        stub.RespondQueryTaskCompleted.assert_awaited_once()
+        request = stub.RespondQueryTaskCompleted.await_args.args[0]
+        assert request.task_token == task.task_token
+        assert request.result.result_type == QUERY_RESULT_TYPE_FAILED
+        assert request.result.error_message == str(error)
+        stub.RespondDecisionTaskFailed.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_query", [False, True])
+    async def test_other_failures_are_logged_once_with_the_traceback(
+        self, caplog, with_query: bool
+    ):
+        handler = _make_handler(_mock_emitter(), _mock_registry())
+        error = FatalDecisionError("fatal")
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch.object(
+                handler,
+                "_handle_task_implementation",
+                new=AsyncMock(side_effect=error),
+            ),
+        ):
+            await handler.handle_task(_make_task(with_query=with_query))
+
+        failures = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(failures) == 1
+        record = failures[0]
+        assert record.getMessage() == "Decision task processing failure"
+        assert record.levelno == logging.ERROR
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert record.error_type == "FatalDecisionError"
+        assert record.is_query_task is with_query
+
+
+# ---------------------------------------------------------------------------
+# DecisionTaskHandler: failure logging
+# ---------------------------------------------------------------------------
+
+
+class TestFailureLogging:
+    @staticmethod
+    def _errors(caplog):
+        return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_unregistered_workflow_type_is_logged_once(self, caplog):
+        # The default registry is empty, so the workflow type is not found.
+        handler = _make_handler()
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(_make_task())
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Decision task processing failure"
+        assert errors[0].error_type == "KeyError"
+        handler._client.worker_stub.RespondDecisionTaskFailed.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unregistered_workflow_type_on_a_query_task_is_logged_once(
+        self, caplog
+    ):
+        handler = _make_handler()
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(_make_task(with_query=True))
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Workflow type not found in registry"
+        handler._client.worker_stub.RespondQueryTaskCompleted.assert_awaited_once()
+        handler._client.worker_stub.RespondDecisionTaskFailed.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_missing_workflow_execution_is_logged_once(self, caplog):
+        handler = _make_handler()
+        task = _make_task()
+        task.workflow_execution = None
+
+        with caplog.at_level(logging.DEBUG):
+            await handler.handle_task(task)
+
+        errors = self._errors(caplog)
+        assert len(errors) == 1
+        assert errors[0].getMessage() == "Decision task processing failure"
+        assert errors[0].error_type == "ValueError"
 
 
 # ---------------------------------------------------------------------------

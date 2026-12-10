@@ -63,6 +63,7 @@ from typing import (
 
 from cadence._internal.activity._definition import BaseDefinition
 from cadence._internal.workflow.child_workflow_future import ChildWorkflowFutureImpl
+from cadence._internal.workflow.clock import WorkflowClock
 from cadence._internal.workflow.deterministic_event_loop import (
     DeterministicEventLoop,
     FatalDecisionError,
@@ -215,6 +216,9 @@ class _InMemoryWorkflowContext(WorkflowContext):
 
     def data_converter(self) -> DataConverter:
         return self._info.data_converter
+
+    def now(self) -> datetime:
+        return self._env.now()
 
     async def execute_activity(
         self,
@@ -377,6 +381,9 @@ class _InterceptedWorkflowContext(WorkflowContext):
     def data_converter(self) -> DataConverter:
         return self._inner.data_converter()
 
+    def now(self) -> datetime:
+        return self._inner.now()
+
     def is_cancel_requested(self) -> bool:
         return self._inner.is_cancel_requested()
 
@@ -395,7 +402,7 @@ class _Execution:
         self.info = info
         self._definition = workflow_definition
         self._data_converter = info.data_converter
-        self._loop = DeterministicEventLoop()
+        self._loop = DeterministicEventLoop(env._clock)
         # WorkflowInstance operates purely on decoded Python values; this
         # execution owns the DataConverter and decodes inputs / encodes outputs
         # at the boundary (mirroring the production WorkflowEngine).
@@ -645,7 +652,7 @@ class TestWorkflowEnvironment:
         # Signals emitted via signal_external_workflow/signal_child_workflow,
         # delivered after the current decision completes.
         self._pending_signals: list[Tuple[str, str, Payload]] = []
-        self._now = start_time or datetime.now(timezone.utc)
+        self._clock = WorkflowClock(start_time or datetime.now(timezone.utc))
         # The execution currently being driven on the worker thread. Timers
         # scheduled during a decision register on this execution's heap.
         self._driving_execution: Optional[_Execution] = None
@@ -690,7 +697,7 @@ class TestWorkflowEnvironment:
 
     def now(self) -> datetime:
         """Return the current workflow (virtual) time."""
-        return self._now
+        return self._clock.now()
 
     def is_workflow_completed(self, workflow_id: str = "", run_id: str = "") -> bool:
         return self._get_execution(workflow_id).completed
@@ -746,14 +753,13 @@ class TestWorkflowEnvironment:
             raise RuntimeError("start_timer called outside of a workflow decision")
         loop = cast(DeterministicEventLoop, get_running_loop())
         future: "Future[None]" = loop.create_future()
-        execution.add_timer(self._now + duration, future)
+        execution.add_timer(self._clock.now() + duration, future)
         return future
 
     def _advance_clock_to(self, when: datetime) -> None:
         # The clock only moves forward, so a timer whose deadline is at or
         # before the current time fires without rewinding it.
-        if when > self._now:
-            self._now = when
+        self._clock.advance_to(when)
 
     def _resolve_workflow(
         self, workflow: Union[str, WorkflowDefinition]

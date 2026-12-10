@@ -8,6 +8,7 @@ import threading
 from typing import Callable, Any, TypeVar, Coroutine, Awaitable, Generator, NoReturn
 from typing_extensions import Unpack, TypeVarTuple
 
+from cadence._internal.workflow.clock import WorkflowClock
 from cadence._internal.workflow.waiter import Waiter
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,8 @@ class DeterministicEventLoop(AbstractEventLoop):
     Code is mostly copied from asyncio.BaseEventLoop without I/O or timer operations.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clock: WorkflowClock | None = None) -> None:
+        self._clock = clock or WorkflowClock()
         self._thread_id: int | None = None  # indicate if the event loop is running
         self._debug: bool = False
         self._ready: collections.deque[events.Handle] = collections.deque()
@@ -268,9 +270,10 @@ class DeterministicEventLoop(AbstractEventLoop):
         """Returns True if the event loop was closed."""
         return self._closed
 
-    # Timer operations - not supported for deterministic execution
     def time(self) -> float:
-        raise NotImplementedError("Timers not supported in deterministic event loop")
+        return self._clock.now().timestamp()
+
+    # Timer operations - not supported for deterministic execution
 
     def call_later(  # type: ignore[override]
         self,

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Type, Unpack
 
 import pytest
@@ -97,6 +97,15 @@ class TimerWorkflow:
     async def run(self) -> str:
         await workflow.sleep(timedelta(hours=1))
         return "done"
+
+
+@registry.workflow
+class NowWorkflow:
+    @workflow.run
+    async def run(self) -> list[float]:
+        times = [workflow.now().timestamp(), asyncio.get_running_loop().time()]
+        await workflow.sleep(timedelta(hours=1))
+        return times + [workflow.now().timestamp()]
 
 
 @registry.workflow
@@ -414,6 +423,18 @@ async def test_timer_advances_virtual_clock(env: TestWorkflowEnvironment):
     await env.client.start_workflow("TimerWorkflow", task_list="tl")
     assert env.get_workflow_result(str) == "done"
     assert env.now() - before == timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_now_follows_virtual_clock():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with TestWorkflowEnvironment(registry, start_time=start) as env:
+        await env.client.start_workflow("NowWorkflow", task_list="tl")
+        assert env.get_workflow_result(list[float]) == [
+            start.timestamp(),
+            start.timestamp(),
+            (start + timedelta(hours=1)).timestamp(),
+        ]
 
 
 @pytest.mark.asyncio

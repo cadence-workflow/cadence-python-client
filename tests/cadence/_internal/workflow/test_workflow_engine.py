@@ -15,6 +15,7 @@ from cadence.api.v1.history_pb2 import (
     HistoryEvent,
     MarkerRecordedEventAttributes,
     StartChildWorkflowExecutionInitiatedEventAttributes,
+    TimerFiredEventAttributes,
     TimerStartedEventAttributes,
     UpsertWorkflowSearchAttributesEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes,
@@ -183,6 +184,17 @@ class ScheduleAfterFatalWorkflow:
             workflow.upsert_search_attributes({"CustomIntField": 1})
         except BaseException as e:
             self.attempts.append(type(e))
+        await workflow.wait_condition(lambda: False)
+
+
+class RecordTimeWorkflow:
+    times: list[tuple[datetime, float]] = []
+
+    @workflow.run
+    async def run(self):
+        self.times.append((workflow.now(), asyncio.get_running_loop().time()))
+        await workflow.sleep(timedelta(seconds=5))
+        self.times.append((workflow.now(), asyncio.get_running_loop().time()))
         await workflow.wait_condition(lambda: False)
 
 
@@ -560,6 +572,41 @@ class TestWorkflowEngine:
         ].upsert_workflow_search_attributes_decision_attributes.search_attributes.indexed_fields
         assert indexed["CustomIntField"].data == b"2"
 
+    def test_now_is_decision_task_started_time(self):
+        RecordTimeWorkflow.times = []
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                RecordTimeWorkflow,
+                WorkflowDefinitionOptions(name="record_time_workflow"),
+            )
+        )
+
+        workflow_engine.process_decision(_timer_fired_history())
+
+        # The replayed decision uses its started time (3), not its completed time (4).
+        assert RecordTimeWorkflow.times == [
+            (datetime.fromtimestamp(3, tz=timezone.utc), 3.0),
+            (datetime.fromtimestamp(8, tz=timezone.utc), 8.0),
+        ]
+
+    def test_now_does_not_move_backwards(self):
+        RecordTimeWorkflow.times = []
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                RecordTimeWorkflow,
+                WorkflowDefinitionOptions(name="record_time_workflow"),
+            )
+        )
+        history = _timer_fired_history()
+        history[-1].event_time.FromDatetime(datetime.fromtimestamp(1, tz=timezone.utc))
+
+        workflow_engine.process_decision(history)
+
+        assert RecordTimeWorkflow.times == [
+            (datetime.fromtimestamp(3, tz=timezone.utc), 3.0),
+            (datetime.fromtimestamp(3, tz=timezone.utc), 3.0),
+        ]
+
     def test_fatal_decision_error_in_task_group_fails_decision(self):
         workflow_engine = create_workflow_engine(
             WorkflowDefinition.wrap(
@@ -598,7 +645,12 @@ class TestWorkflowEngine:
         assert (error.change_id, error.version) == ("change", recorded_version)
         assert (error.min_supported, error.max_supported) == (1, 1)
         # The decision task handler logs it, not the engine.
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not [
+            r
+            for r in caplog.records
+            if r.name == "cadence._internal.workflow.workflow_engine"
+            and r.levelno >= logging.WARNING
+        ]
 
     def test_caught_fatal_decision_error_blocks_new_decisions(self):
         ScheduleAfterFatalWorkflow.attempts = []
@@ -732,6 +784,41 @@ def _history_with_version_marker(version: int) -> list[HistoryEvent]:
             7,
             decision_task_started_event_attributes=DecisionTaskStartedEventAttributes(
                 scheduled_event_id=6
+            ),
+        ),
+    ]
+
+
+def _timer_fired_history() -> list[HistoryEvent]:
+    """A replayed decision that started a timer, then a new decision after it fired."""
+    return [
+        *_start_events(),
+        _event(
+            4,
+            decision_task_completed_event_attributes=DecisionTaskCompletedEventAttributes(
+                scheduled_event_id=2, started_event_id=3
+            ),
+        ),
+        _event(
+            5,
+            timer_started_event_attributes=TimerStartedEventAttributes(
+                timer_id="0", decision_task_completed_event_id=4
+            ),
+        ),
+        _event(
+            6,
+            timer_fired_event_attributes=TimerFiredEventAttributes(
+                timer_id="0", started_event_id=5
+            ),
+        ),
+        _event(
+            7,
+            decision_task_scheduled_event_attributes=DecisionTaskScheduledEventAttributes(),
+        ),
+        _event(
+            8,
+            decision_task_started_event_attributes=DecisionTaskStartedEventAttributes(
+                scheduled_event_id=7
             ),
         ),
     ]

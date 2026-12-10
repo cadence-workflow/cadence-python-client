@@ -64,9 +64,11 @@ class DecisionEventsIterator(Iterator[DecisionEvents]):
         decision_input_events: List[HistoryEvent] = []
         decision_output_events: List[HistoryEvent] = []
         decision_event: Optional[HistoryEvent] = None
+        decision_started_event: Optional[HistoryEvent] = None
         for event in self._events:
             match event.WhichOneof("attributes"):
                 case "decision_task_started_event_attributes":
+                    decision_started_event = event
                     next_event = self._events.peek()
 
                     # latest event, not replay, assign started event as decision event insteaad
@@ -94,7 +96,7 @@ class DecisionEventsIterator(Iterator[DecisionEvents]):
                 case _:
                     decision_input_events.append(event)
 
-        if not decision_event:
+        if not decision_event or not decision_started_event:
             raise StopIteration("no decision event found")
 
         # collect decision output events
@@ -104,7 +106,9 @@ class DecisionEventsIterator(Iterator[DecisionEvents]):
                 break
             decision_output_events.append(next(self._events))
 
-        replay_current_time = decision_event.event_time.ToDatetime(tzinfo=timezone.utc)
+        replay_current_time = decision_started_event.event_time.ToDatetime(
+            tzinfo=timezone.utc
+        )
 
         replay: bool
         next_decision_event_id: int

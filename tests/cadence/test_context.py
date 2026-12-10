@@ -16,7 +16,7 @@ from cadence._internal.context import (
     inject_headers,
 )
 from cadence._internal.workflow.workflow_engine import WorkflowEngine
-from cadence.api.v1.common_pb2 import ActivityType, Header, Payload
+from cadence.api.v1.common_pb2 import ActivityType, Header, Payload, WorkflowExecution
 from cadence.api.v1.history_pb2 import (
     ActivityTaskCompletedEventAttributes,
     ActivityTaskScheduledEventAttributes,
@@ -37,6 +37,7 @@ from cadence.client import (
 )
 from cadence.context import ContextVarPropagator
 from cadence.data_converter import DefaultDataConverter
+from cadence.error import WorkflowFailure
 from cadence.metrics import NoOpMetricsEmitter
 from cadence.testing import TestWorkflowEnvironment
 from cadence.worker._types import WorkerOptions
@@ -416,16 +417,19 @@ async def test_test_environment_propagates_client_workflow_activity_and_child() 
             )
             return f"{value.get()}:{activity_value}:{child_value}"
 
-    with TestWorkflowEnvironment(
+    async with TestWorkflowEnvironment(
         registry, context_propagators=(propagator,)
     ) as environment:
         token = value.set("client")
         try:
-            await environment.client.start_workflow("Parent", task_list="test")
+            execution = await _start(environment, "Parent")
         finally:
             value.reset(token)
 
-        assert environment.get_workflow_result(str) == "client:client:client"
+        assert (
+            await environment.get_workflow_result(execution, str)
+            == "client:client:client"
+        )
         with pytest.raises(LookupError):
             value.get()
 
@@ -446,14 +450,12 @@ async def test_test_environment_query_sees_propagated_context() -> None:
         def context(self) -> str:
             return value.get()
 
-    with TestWorkflowEnvironment(
+    async with TestWorkflowEnvironment(
         registry, context_propagators=(propagator,)
     ) as environment:
         token = value.set("from-start")
         try:
-            execution = await environment.client.start_workflow(
-                "WaitingWorkflow", task_list="test"
-            )
+            execution = await _start(environment, "WaitingWorkflow")
         finally:
             value.reset(token)
 
@@ -485,10 +487,20 @@ async def test_test_environment_activity_does_not_inherit_workflow_locals() -> N
                 schedule_to_close_timeout=timedelta(seconds=1),
             )
 
-    with TestWorkflowEnvironment(registry) as environment:
-        await environment.client.start_workflow("Parent", task_list="test")
-        with pytest.raises(LookupError):
-            environment.get_workflow_result(str)
+    async with TestWorkflowEnvironment(registry) as environment:
+        execution = await _start(environment, "Parent")
+        with pytest.raises(WorkflowFailure, match="LookupError"):
+            await environment.get_workflow_result(execution, str)
+
+
+async def _start(
+    environment: TestWorkflowEnvironment, workflow_type: str
+) -> WorkflowExecution:
+    return await environment.client.start_workflow(
+        workflow_type,
+        task_list=environment.task_list,
+        execution_start_to_close_timeout=timedelta(minutes=1),
+    )
 
 
 def _started_events(headers: Mapping[str, bytes]) -> list[HistoryEvent]:

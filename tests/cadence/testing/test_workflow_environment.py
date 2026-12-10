@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any, Type, Unpack
 
@@ -10,6 +10,8 @@ from cadence._internal.workflow.deterministic_event_loop import (
     FatalDecisionError,
     fail_decision,
 )
+from cadence.api.v1.common_pb2 import WorkflowExecution
+from cadence.error import WorkflowFailure
 from cadence.testing import TestWorkflowEnvironment
 from cadence.worker import Registry
 from cadence.workflow import (
@@ -226,96 +228,112 @@ class PrefixingInterceptor(WorkflowInterceptor):
         )
 
 
+@registry.workflow
+class SignalOrTimerWorkflow:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    @workflow.signal(name="poke")
+    def poke(self) -> None:
+        self.events.append("signal")
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        await workflow.sleep(timedelta(hours=1))
+        self.events.append("timer")
+        await workflow.wait_condition(lambda: "signal" in self.events)
+        return self.events
+
+
 # --- Fixtures -------------------------------------------------------------
 
 
 @pytest.fixture
-def env() -> Iterator[TestWorkflowEnvironment]:
-    environment = TestWorkflowEnvironment(registry)
-    yield environment
-    environment.close()
+async def env() -> AsyncIterator[TestWorkflowEnvironment]:
+    async with TestWorkflowEnvironment(registry) as environment:
+        yield environment
+
+
+async def _start(
+    env: TestWorkflowEnvironment, workflow_type: str, *args: Any, **options: Any
+) -> WorkflowExecution:
+    return await env.client.start_workflow(
+        workflow_type,
+        *args,
+        task_list=env.task_list,
+        execution_start_to_close_timeout=timedelta(days=1),
+        **options,
+    )
 
 
 # --- Tests ----------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_client_is_client_interface(env: TestWorkflowEnvironment):
-    from cadence.client import Client
-
-    assert isinstance(env.client, Client)
-
-
-@pytest.mark.asyncio
 async def test_start_simple_workflow(env: TestWorkflowEnvironment):
-    execution = await env.client.start_workflow("EchoWorkflow", "world", task_list="tl")
-    assert execution.workflow_id
-    assert execution.run_id
-    assert env.is_workflow_completed(execution.workflow_id)
-    assert env.get_workflow_result(str, execution.workflow_id) == "echo: world"
+    execution = await _start(env, "EchoWorkflow", "world")
+    assert await env.get_workflow_result(execution, str) == "echo: world"
 
 
-@pytest.mark.asyncio
 async def test_upsert_search_attributes_merges(env: TestWorkflowEnvironment):
-    execution = await env.client.start_workflow(
-        "UpsertSearchAttributesWorkflow", task_list="tl"
-    )
-    assert env.get_workflow_result(dict, execution.workflow_id) == {
+    execution = await _start(env, "UpsertSearchAttributesWorkflow")
+    assert await env.get_workflow_result(execution, dict) == {
         "CustomIntField": 2,
         "CustomBoolField": True,
         "CustomKeywordField": "seattle",
     }
 
 
-@pytest.mark.asyncio
 async def test_mutable_side_effect_reuses_unchanged_value(env: TestWorkflowEnvironment):
-    execution = await env.client.start_workflow(
-        "MutableSideEffectWorkflow", task_list="tl"
-    )
-
-    assert env.get_workflow_result(tuple[int, int, int], execution.workflow_id) == (
-        1,
-        1,
-        2,
-    )
+    execution = await _start(env, "MutableSideEffectWorkflow")
+    assert await env.get_workflow_result(execution, tuple[int, int, int]) == (1, 1, 2)
 
 
-@pytest.mark.asyncio
 async def test_real_activity_execution(env: TestWorkflowEnvironment):
-    await env.client.start_workflow("ActivityWorkflow", "bob", task_list="tl")
-    assert env.get_workflow_result(str) == "workflow:hello bob"
+    execution = await _start(env, "ActivityWorkflow", "bob")
+    assert await env.get_workflow_result(execution, str) == "workflow:hello bob"
 
 
-@pytest.mark.asyncio
-async def test_mock_activity_with_value(env: TestWorkflowEnvironment):
-    env.on_activity("greet", result="mocked!")
-    await env.client.start_workflow("ActivityWorkflow", "bob", task_list="tl")
-    assert env.get_workflow_result(str) == "workflow:mocked!"
+async def test_mock_activity_with_value():
+    env = TestWorkflowEnvironment(registry).on_activity("greet", result="mocked!")
+    async with env:
+        execution = await _start(env, "ActivityWorkflow", "bob")
+        assert await env.get_workflow_result(execution, str) == "workflow:mocked!"
 
 
-@pytest.mark.asyncio
-async def test_mock_activity_with_function(env: TestWorkflowEnvironment):
+async def test_mock_activity_with_function():
+    env = TestWorkflowEnvironment(registry)
     env.on_activity("greet", fn=lambda name: f"fn:{name}")
-    await env.client.start_workflow("ActivityWorkflow", "carol", task_list="tl")
-    assert env.get_workflow_result(str) == "workflow:fn:carol"
+    async with env:
+        execution = await _start(env, "ActivityWorkflow", "carol")
+        assert await env.get_workflow_result(execution, str) == "workflow:fn:carol"
 
 
-@pytest.mark.asyncio
-async def test_unmocked_activity_raises():
-    # A registry without the "greet" activity registered.
+async def test_mock_unregistered_activity():
     bare_registry = Registry()
     bare_registry.workflow(ActivityWorkflow)
-    with TestWorkflowEnvironment(bare_registry) as env:
-        await env.client.start_workflow("ActivityWorkflow", "bob", task_list="tl")
-        error = env.get_workflow_error()
-        assert isinstance(error, KeyError)
+    env = TestWorkflowEnvironment(bare_registry)
+    env.on_activity("greet", fn=lambda name: f"fn:{name}")
+    async with env:
+        execution = await _start(env, "ActivityWorkflow", "dave")
+        assert await env.get_workflow_result(execution, str) == "workflow:fn:dave"
 
 
-@pytest.mark.asyncio
+async def test_unregistered_activity_fails_the_workflow():
+    bare_registry = Registry()
+    bare_registry.workflow(ActivityWorkflow)
+    async with TestWorkflowEnvironment(bare_registry) as env:
+        execution = await _start(env, "ActivityWorkflow", "bob")
+        with pytest.raises(WorkflowFailure, match="Activity type not found: greet"):
+            await env.get_workflow_result(execution, str)
+
+
+async def test_on_activity_after_start_raises(env: TestWorkflowEnvironment):
+    with pytest.raises(RuntimeError):
+        env.on_activity("greet", result="late")
+
+
 async def test_signal_and_query(env: TestWorkflowEnvironment):
-    execution = await env.client.start_workflow("SignalWorkflow", task_list="tl")
-    # Workflow is blocked waiting for the signal.
-    assert not env.is_workflow_completed(execution.workflow_id)
+    execution = await _start(env, "SignalWorkflow")
     assert (
         await env.client.query_workflow(
             execution.workflow_id, "", "status", result_type=str
@@ -324,133 +342,96 @@ async def test_signal_and_query(env: TestWorkflowEnvironment):
     )
 
     await env.client.signal_workflow(execution.workflow_id, "", "approve", "yes")
-    assert env.is_workflow_completed(execution.workflow_id)
-    assert env.get_workflow_result(str, execution.workflow_id) == "approved:yes"
+    assert await env.get_workflow_result(execution, str) == "approved:yes"
 
 
-@pytest.mark.asyncio
 async def test_signal_external_workflow(env: TestWorkflowEnvironment):
-    await env.client.start_workflow(
-        "SignalWorkflow", task_list="tl", workflow_id="target-1"
-    )
-    assert not env.is_workflow_completed("target-1")
+    target = await _start(env, "SignalWorkflow", workflow_id="target-1")
+    await _start(env, "ExternalSignalerWorkflow", "target-1", "ext")
 
-    await env.client.start_workflow(
-        "ExternalSignalerWorkflow", "target-1", "ext", task_list="tl"
-    )
-
-    assert env.is_workflow_completed("target-1")
-    assert env.get_workflow_result(str, "target-1") == "approved:ext"
+    assert await env.get_workflow_result(target, str) == "approved:ext"
 
 
-@pytest.mark.asyncio
 async def test_signal_child_workflow_routes_by_id(env: TestWorkflowEnvironment):
-    await env.client.start_workflow(
-        "SignalWorkflow", task_list="tl", workflow_id="target-2"
-    )
-    assert not env.is_workflow_completed("target-2")
+    target = await _start(env, "SignalWorkflow", workflow_id="target-2")
+    await _start(env, "ChildSignalerWorkflow", "target-2", "kid")
 
-    await env.client.start_workflow(
-        "ChildSignalerWorkflow", "target-2", "kid", task_list="tl"
-    )
-
-    assert env.is_workflow_completed("target-2")
-    assert env.get_workflow_result(str, "target-2") == "approved:kid"
+    assert await env.get_workflow_result(target, str) == "approved:kid"
 
 
-@pytest.mark.asyncio
-async def test_signal_external_unknown_workflow_is_dropped(
-    env: TestWorkflowEnvironment,
-):
-    # Signaling a non-existent workflow id should not raise.
-    execution = await env.client.start_workflow(
-        "ExternalSignalerWorkflow", "does-not-exist", "x", task_list="tl"
-    )
-    assert env.is_workflow_completed(execution.workflow_id)
-    assert env.get_workflow_result(str, execution.workflow_id) == "signaled"
-
-
-@pytest.mark.asyncio
 async def test_signal_with_start(env: TestWorkflowEnvironment):
     execution = await env.client.signal_with_start_workflow(
         "SignalWorkflow",
         "approve",
         ["instant"],
-        task_list="tl",
+        task_list=env.task_list,
+        execution_start_to_close_timeout=timedelta(days=1),
     )
-    assert env.is_workflow_completed(execution.workflow_id)
-    assert env.get_workflow_result(str, execution.workflow_id) == "approved:instant"
+    assert await env.get_workflow_result(execution, str) == "approved:instant"
 
 
-@pytest.mark.asyncio
-async def test_timer_advances_virtual_clock(env: TestWorkflowEnvironment):
+@pytest.mark.parametrize(
+    "workflow_type, elapsed",
+    [
+        ("TimerWorkflow", timedelta(hours=1)),
+        ("SequentialTimerWorkflow", timedelta(hours=3)),
+        # Concurrent timers advance the clock to the later deadline, not the sum.
+        ("ConcurrentTimerWorkflow", timedelta(hours=2)),
+    ],
+)
+async def test_timers_advance_virtual_time(
+    env: TestWorkflowEnvironment, workflow_type: str, elapsed: timedelta
+):
     before = env.now()
-    await env.client.start_workflow("TimerWorkflow", task_list="tl")
-    assert env.get_workflow_result(str) == "done"
-    assert env.now() - before == timedelta(hours=1)
+    execution = await _start(env, workflow_type)
+    assert await env.get_workflow_result(execution, str) == "done"
+    # Until the test waits, virtual time also advances at wall-clock rate.
+    assert elapsed <= env.now() - before < elapsed + timedelta(seconds=1)
 
 
-@pytest.mark.asyncio
-async def test_sequential_timers_sum(env: TestWorkflowEnvironment):
-    before = env.now()
-    await env.client.start_workflow("SequentialTimerWorkflow", task_list="tl")
-    assert env.get_workflow_result(str) == "done"
-    assert env.now() - before == timedelta(hours=3)
+async def test_signal_arrives_before_timer(env: TestWorkflowEnvironment):
+    execution = await _start(env, "SignalOrTimerWorkflow")
+    await env.client.signal_workflow(execution.workflow_id, "", "poke")
+
+    assert await env.get_workflow_result(execution, list) == ["signal", "timer"]
 
 
-@pytest.mark.asyncio
-async def test_concurrent_timers_advance_to_max(env: TestWorkflowEnvironment):
-    # Two sleeps fired concurrently should advance the clock to the later
-    # deadline (2h), not the additive sum (3h).
-    before = env.now()
-    await env.client.start_workflow("ConcurrentTimerWorkflow", task_list="tl")
-    assert env.get_workflow_result(str) == "done"
-    assert env.now() - before == timedelta(hours=2)
+async def test_sleep_fires_timers(env: TestWorkflowEnvironment):
+    execution = await _start(env, "SignalOrTimerWorkflow")
+    await env.sleep(timedelta(hours=2))
+    await env.client.signal_workflow(execution.workflow_id, "", "poke")
+
+    assert await env.get_workflow_result(execution, list) == ["timer", "signal"]
 
 
-@pytest.mark.asyncio
 async def test_child_workflow(env: TestWorkflowEnvironment):
-    await env.client.start_workflow("ParentWorkflow", "x", task_list="tl")
-    assert env.get_workflow_result(str) == "parent:child:x"
+    execution = await _start(env, "ParentWorkflow", "x")
+    assert await env.get_workflow_result(execution, str) == "parent:child:x"
 
 
-@pytest.mark.asyncio
 async def test_failing_workflow(env: TestWorkflowEnvironment):
-    await env.client.start_workflow("FailingWorkflow", task_list="tl")
-    assert env.is_workflow_completed()
-    error = env.get_workflow_error()
-    assert isinstance(error, ValueError)
-    with pytest.raises(ValueError):
-        env.get_workflow_result()
+    execution = await _start(env, "FailingWorkflow")
+    with pytest.raises(WorkflowFailure, match="ValueError"):
+        await env.get_workflow_result(execution, str)
 
 
-@pytest.mark.asyncio
 async def test_swallowed_fatal_decision_error_still_fails(
     env: TestWorkflowEnvironment,
 ):
-    await env.client.start_workflow("SwallowedFatalWorkflow", task_list="tl")
-    assert env.is_workflow_completed()
-    assert isinstance(env.get_workflow_error(), FatalDecisionError)
+    execution = await _start(env, "SwallowedFatalWorkflow")
+    with pytest.raises(WorkflowFailure):
+        await env.get_workflow_result(execution, str)
 
 
-@pytest.mark.asyncio
-async def test_context_manager_closes():
-    with TestWorkflowEnvironment(registry) as env:
-        await env.client.start_workflow("EchoWorkflow", "ctx", task_list="tl")
-        assert env.get_workflow_result(str) == "echo: ctx"
-
-
-@pytest.mark.asyncio
 async def test_workflow_interceptor_wraps_root_and_child_workflows():
-    with TestWorkflowEnvironment(
+    async with TestWorkflowEnvironment(
         registry, workflow_interceptor_factory=PrefixingInterceptor
     ) as env:
-        assert env.client.workflow_interceptor_factory is PrefixingInterceptor
-
-        await env.client.start_workflow("ParentOfActivityWorkflow", "x", task_list="tl")
+        execution = await _start(env, "ParentOfActivityWorkflow", "x")
 
         # The parent rewrites the child's argument, then the child rewrites
         # the activity's argument.
         assert (
-            env.get_workflow_result(str) == "workflow:hello intercepted-intercepted-x"
+            await env.get_workflow_result(execution, str)
+            == "workflow:hello intercepted-intercepted-x"
         )

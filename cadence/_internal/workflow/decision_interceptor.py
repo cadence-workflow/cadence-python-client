@@ -260,7 +260,9 @@ class DecisionInterceptor(WorkflowInterceptor):
         if duration.total_seconds() <= 0:  # shortcut
             return
         attributes = StartTimerDecisionAttributes()
-        attributes.start_to_fire_timeout.FromTimedelta(duration)
+        attributes.start_to_fire_timeout.FromTimedelta(
+            _round_to_nearest_second(duration)
+        )
         future = self._decision_manager.start_timer(attributes)
         await future
 

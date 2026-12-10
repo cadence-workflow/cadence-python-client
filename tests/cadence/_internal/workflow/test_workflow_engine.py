@@ -215,6 +215,12 @@ class AsyncioSleepWorkflow:
         await workflow.wait_condition(lambda: False)
 
 
+class SubSecondSleepWorkflow:
+    @workflow.run
+    async def run(self):
+        await workflow.sleep(timedelta(milliseconds=500))
+
+
 class AsyncioTimeoutWorkflow:
     @workflow.run
     async def run(self):
@@ -681,6 +687,24 @@ class TestWorkflowEngine:
             workflow_engine.process_decision(_start_events())
 
         assert isinstance(exc.value.__cause__, ValueError)
+
+    def test_timer_rounds_up_to_whole_seconds(self):
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                SubSecondSleepWorkflow,
+                WorkflowDefinitionOptions(name="sub_second_sleep_workflow"),
+            )
+        )
+
+        decision_result = workflow_engine.process_decision(_start_events())
+
+        assert decision_result.decisions == [
+            Decision(
+                start_timer_decision_attributes=StartTimerDecisionAttributes(
+                    timer_id="0", start_to_fire_timeout=Duration(seconds=1)
+                )
+            )
+        ]
 
     def test_asyncio_timeout_cancels_workflow_timer(self):
         workflow_engine = create_workflow_engine(

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import replace
 from asyncio import get_running_loop
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import timedelta
 from math import ceil
-from typing import Iterator, Optional, Any, Unpack, Type, cast, Callable, Mapping
+from typing import Any, Unpack, Type, cast, Callable, Mapping
 
 from cadence._internal.workflow.child_workflow_future import ChildWorkflowFutureImpl
 from cadence._internal.workflow.deterministic_event_loop import DeterministicEventLoop
@@ -44,7 +43,6 @@ from cadence.api.v1.decision_pb2 import (
     UpsertWorkflowSearchAttributesDecisionAttributes,
 )
 from cadence.api.v1.tasklist_pb2 import TaskList, TaskListKind
-from cadence.data_converter import DataConverter
 from cadence.context import ContextPropagator
 from cadence.workflow import (
     ActivityOptions,
@@ -52,12 +50,10 @@ from cadence.workflow import (
     ChildWorkflowOptions,
     ResultType,
     SearchAttributeType,
-    WorkflowCancellationInfo,
-    WorkflowContext,
     WorkflowInfo,
+    WorkflowInterceptor,
     DEFAULT_VERSION,
 )
-from cadence.api.v1.history_pb2 import WorkflowExecutionCancelRequestedEventAttributes
 
 _DEFAULT_ACTIVITY_OPTIONS: ActivityOptions = {
     "schedule_to_close_timeout": timedelta(hours=1),
@@ -65,26 +61,25 @@ _DEFAULT_ACTIVITY_OPTIONS: ActivityOptions = {
 }
 
 
-class Context(WorkflowContext):
+class DecisionInterceptor(WorkflowInterceptor):
+    """Innermost interceptor: turns workflow operations into decisions.
+
+    Owns the workflow's WorkflowInfo, since upserting search attributes updates it.
+    """
+
     def __init__(
         self,
         info: WorkflowInfo,
         decision_manager: DecisionManager,
-        context_propagators: tuple[ContextPropagator, ...] = (),
+        context_propagators: tuple[ContextPropagator, ...],
     ):
         self._info = info
-        self._replay_mode = True
-        self._replay_current_time: Optional[datetime] = None
         self._decision_manager = decision_manager
         self._context_propagators = context_propagators
-        self._cancellation_info: WorkflowCancellationInfo | None = None
         self._change_versions: dict[str, int] = {}
 
     def info(self) -> WorkflowInfo:
         return self._info
-
-    def data_converter(self) -> DataConverter:
-        return self.info().data_converter
 
     async def execute_activity(
         self,
@@ -125,10 +120,10 @@ class Context(WorkflowContext):
             else self._info.workflow_task_list
         )
 
-        activity_input = self.data_converter().to_data(list(args))
+        activity_input = self._info.data_converter.to_data(list(args))
         schedule_attributes = ScheduleActivityTaskDecisionAttributes(
             activity_type=ActivityType(name=activity),
-            domain=self.info().workflow_domain,
+            domain=self._info.workflow_domain,
             task_list=TaskList(kind=TaskListKind.TASK_LIST_KIND_NORMAL, name=task_list),
             input=activity_input,
             retry_policy=retry_policy_to_proto(opts.get("retry_policy")),
@@ -143,21 +138,9 @@ class Context(WorkflowContext):
         future = self._decision_manager.schedule_activity(schedule_attributes)
         result_payload = await future
 
-        result = self.data_converter().from_data(result_payload, [result_type])[0]
+        result = self._info.data_converter.from_data(result_payload, [result_type])[0]
 
         return cast(ResultType, result)
-
-    async def execute_child_workflow(
-        self,
-        workflow_type: str,
-        result_type: Type[ResultType],
-        *args: Any,
-        **kwargs: Unpack[ChildWorkflowOptions],
-    ) -> ResultType:
-        future = await self.start_child_workflow(
-            workflow_type, result_type, *args, **kwargs
-        )
-        return await future
 
     async def start_child_workflow(
         self,
@@ -181,7 +164,7 @@ class Context(WorkflowContext):
             run_id=workflow_execution.run_id,
             result_future=result_future,
             result_type=result_type,
-            data_converter=self.data_converter(),
+            data_converter=self._info.data_converter,
         )
 
     def _build_child_workflow_attrs(
@@ -220,7 +203,7 @@ class Context(WorkflowContext):
                 "workflow_id_reuse_policy cannot be WORKFLOW_ID_REUSE_POLICY_INVALID"
             )
 
-        child_input = self.data_converter().to_data(list(args))
+        child_input = self._info.data_converter.to_data(list(args))
         schedule_attributes = StartChildWorkflowExecutionDecisionAttributes(
             domain=domain,
             workflow_id=workflow_id,
@@ -241,7 +224,7 @@ class Context(WorkflowContext):
         if cron_schedule:
             schedule_attributes.cron_schedule = cron_schedule
 
-        memo_proto = memo_to_proto(self.data_converter(), kwargs.get("memo"))
+        memo_proto = memo_to_proto(self._info.data_converter, kwargs.get("memo"))
         if memo_proto is not None:
             schedule_attributes.memo.CopyFrom(memo_proto)
 
@@ -273,7 +256,7 @@ class Context(WorkflowContext):
             workflow_id, signal_name, args, run_id=run_id, domain=domain
         )
 
-    async def start_timer(self, duration: timedelta):
+    async def start_timer(self, duration: timedelta) -> None:
         if duration.total_seconds() <= 0:  # shortcut
             return
         attributes = StartTimerDecisionAttributes()
@@ -281,22 +264,14 @@ class Context(WorkflowContext):
         future = self._decision_manager.start_timer(attributes)
         await future
 
-    def set_replay_mode(self, replay: bool) -> None:
-        """Set whether the workflow is currently in replay mode."""
-        self._replay_mode = replay
-
-    def is_replay_mode(self) -> bool:
-        """Check if the workflow is currently in replay mode."""
-        return self._replay_mode
-
     def side_effect(
         self,
         fn: Callable[[], ResultType],
         result_type: Type[ResultType],
     ) -> ResultType:
         details = Payload()
-        if not self.is_replay_mode():
-            details = self.data_converter().to_data([fn()])
+        if not self._decision_manager.is_replaying():
+            details = self._info.data_converter.to_data([fn()])
         result_payload = self._decision_manager.record_marker(
             RecordMarkerDecisionAttributes(
                 marker_name=SIDE_EFFECT_MARKER_NAME,
@@ -305,7 +280,7 @@ class Context(WorkflowContext):
         )
         return cast(
             ResultType,
-            self.data_converter().from_data(result_payload, [result_type])[0],
+            self._info.data_converter.from_data(result_payload, [result_type])[0],
         )
 
     def mutable_side_effect(
@@ -322,7 +297,7 @@ class Context(WorkflowContext):
         access_count, stored_payload, has_history_update = (
             self._decision_manager.mutable_side_effect_value(id)
         )
-        if self.is_replay_mode():
+        if self._decision_manager.is_replaying():
             if stored_payload is None:
                 raise ValueError(
                     "No recorded value for mutable_side_effect "
@@ -334,14 +309,14 @@ class Context(WorkflowContext):
                 )
             return cast(
                 ResultType,
-                self.data_converter().from_data(stored_payload, [result_type])[0],
+                self._info.data_converter.from_data(stored_payload, [result_type])[0],
             )
 
         value = fn()
         if stored_payload is not None:
             stored_value = cast(
                 ResultType,
-                self.data_converter().from_data(stored_payload, [result_type])[0],
+                self._info.data_converter.from_data(stored_payload, [result_type])[0],
             )
             if not updated(stored_value, value):
                 return stored_value
@@ -349,11 +324,11 @@ class Context(WorkflowContext):
         result_payload = self._decision_manager.record_mutable_side_effect(
             id,
             access_count,
-            self.data_converter().to_data([value]),
+            self._info.data_converter.to_data([value]),
         )
         return cast(
             ResultType,
-            self.data_converter().from_data(result_payload, [result_type])[0],
+            self._info.data_converter.from_data(result_payload, [result_type])[0],
         )
 
     def upsert_search_attributes(
@@ -362,7 +337,7 @@ class Context(WorkflowContext):
         proto = search_attributes_to_proto(attributes)
         if proto is None:
             raise ValueError("search attributes must not be empty")
-        if not self.is_replay_mode():
+        if not self._decision_manager.is_replaying():
             self._decision_manager.upsert_search_attributes(
                 UpsertWorkflowSearchAttributesDecisionAttributes(
                     search_attributes=proto
@@ -381,7 +356,9 @@ class Context(WorkflowContext):
         validate_version_arguments(change_id, min_supported, max_supported)
         existing_versions = dict(self._change_versions)
         is_new_change = not self._decision_manager.has_version_marker(change_id)
-        selected = DEFAULT_VERSION if self.is_replay_mode() else max_supported
+        selected = (
+            DEFAULT_VERSION if self._decision_manager.is_replaying() else max_supported
+        )
         details = self._decision_manager.version_marker_result(
             change_id,
             encode_version_marker_details(selected),
@@ -389,7 +366,11 @@ class Context(WorkflowContext):
         )
         version = self._decode_recorded_version(change_id, details)
         validate_resolved_version(change_id, version, min_supported, max_supported)
-        if is_new_change and not self.is_replay_mode() and version != DEFAULT_VERSION:
+        if (
+            is_new_change
+            and not self._decision_manager.is_replaying()
+            and version != DEFAULT_VERSION
+        ):
             self.upsert_search_attributes(
                 change_version_search_attributes(
                     change_id,
@@ -410,30 +391,9 @@ class Context(WorkflowContext):
             error.__cause__ = exc
             fail_decision(error)
 
-    def set_replay_current_time(self, current_time: datetime) -> None:
-        """Set the current replay timestamp."""
-        self._replay_current_time = current_time
-
-    def get_replay_current_time(self) -> Optional[datetime]:
-        """Get the current replay timestamp."""
-        return self._replay_current_time
-
     async def wait_condition(self, predicate: Callable[[], bool]) -> None:
         loop = cast(DeterministicEventLoop, get_running_loop())
         await loop.create_waiter(predicate)
-
-    def request_cancel(
-        self, attrs: WorkflowExecutionCancelRequestedEventAttributes
-    ) -> WorkflowCancellationInfo:
-        self._cancellation_info = WorkflowCancellationInfo(
-            cause=attrs.cause,
-            identity=attrs.identity,
-            request_id=attrs.request_id,
-        )
-        return self._cancellation_info
-
-    def is_cancel_requested(self) -> bool:
-        return self._cancellation_info is not None
 
     def inject_propagated_headers(self) -> dict[str, bytes]:
         return inject_headers(self._context_propagators)
@@ -457,7 +417,7 @@ class Context(WorkflowContext):
                 run_id=run_id,
             ),
             signal_name=signal_name,
-            input=self.data_converter().to_data(list(args)),
+            input=self._info.data_converter.to_data(list(args)),
             child_workflow_only=child_workflow_only,
         )
         await self._decision_manager.signal_external_workflow(attrs)
@@ -465,12 +425,3 @@ class Context(WorkflowContext):
 
 def _round_to_nearest_second(delta: timedelta) -> timedelta:
     return timedelta(seconds=ceil(delta.total_seconds()))
-
-
-@contextmanager
-def _activate_workflow_context(ctx: WorkflowContext) -> Iterator[WorkflowContext]:
-    token = WorkflowContext._var.set(ctx)
-    try:
-        yield ctx
-    finally:
-        WorkflowContext._var.reset(token)

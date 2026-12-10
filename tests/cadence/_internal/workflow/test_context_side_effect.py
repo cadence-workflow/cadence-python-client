@@ -2,14 +2,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from cadence._internal.workflow.context import Context, _activate_workflow_context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence.api.v1.common_pb2 import Payload
 from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import WorkflowInfo
-import cadence.workflow as workflow_module
 
 
-def _make_ctx(*, replay: bool = False) -> tuple[Context, MagicMock]:
+def _make_ctx(*, replay: bool = False) -> tuple[DecisionInterceptor, MagicMock]:
     dm = MagicMock()
     dc = DefaultDataConverter()
     info = WorkflowInfo(
@@ -20,8 +19,8 @@ def _make_ctx(*, replay: bool = False) -> tuple[Context, MagicMock]:
         workflow_task_list="tl",
         data_converter=dc,
     )
-    ctx = Context(info, dm)
-    ctx.set_replay_mode(replay)
+    ctx = DecisionInterceptor(info, dm, ())
+    dm.is_replaying.return_value = replay
     return ctx, dm
 
 
@@ -119,18 +118,6 @@ def test_side_effect_raises_if_fn_raises():
         ctx.side_effect(_raises_value_error, int)
 
 
-def test_side_effect_module_level_dispatches_through_context():
-    ctx, dm = _make_ctx()
-    dc = _dc()
-    dm.record_marker.return_value = dc.to_data([7])
-
-    with _activate_workflow_context(ctx):
-        result = workflow_module.side_effect(lambda: 7, int)
-
-    assert result == 7
-    dm.record_marker.assert_called_once()
-
-
 def test_mutable_side_effect_records_first_value():
     ctx, dm = _make_ctx()
     dc = _dc()
@@ -207,18 +194,3 @@ def test_mutable_side_effect_requires_id():
 
     with pytest.raises(ValueError, match="id must not be empty"):
         ctx.mutable_side_effect("", lambda: "value", str, lambda old, new: old != new)
-
-
-def test_mutable_side_effect_module_level_dispatches_through_context():
-    ctx, dm = _make_ctx()
-    dc = _dc()
-    dm.mutable_side_effect_value.return_value = (0, None, False)
-    dm.record_mutable_side_effect.return_value = dc.to_data([7])
-
-    with _activate_workflow_context(ctx):
-        result = workflow_module.mutable_side_effect(
-            "value", lambda: 7, int, lambda old, new: old != new
-        )
-
-    assert result == 7
-    dm.record_mutable_side_effect.assert_called_once()

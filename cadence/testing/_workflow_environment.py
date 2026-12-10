@@ -99,7 +99,7 @@ from cadence.workflow import (
     WorkflowInfo,
     WorkflowInterceptorFactory,
 )
-from cadence._internal.workflow.context import _activate_workflow_context
+from cadence._internal.workflow.workflow_engine import _activate_workflow_context
 from cadence.worker import Registry
 
 logger = logging.getLogger(__name__)
@@ -227,18 +227,6 @@ class _InMemoryWorkflowContext(WorkflowContext):
         return await self._env._invoke_activity(
             activity, result_type, args, self._info, outbound
         )
-
-    async def execute_child_workflow(
-        self,
-        workflow_type: str,
-        result_type: Type[ResultType],
-        *args: Any,
-        **kwargs: Unpack[ChildWorkflowOptions],
-    ) -> ResultType:
-        future = await self.start_child_workflow(
-            workflow_type, result_type, *args, **kwargs
-        )
-        return await future
 
     async def start_child_workflow(
         self,
@@ -374,6 +362,25 @@ class _InMemoryWorkflowContext(WorkflowContext):
         return inject_headers(self._env._context_propagators)
 
 
+class _InterceptedWorkflowContext(WorkflowContext):
+    """Routes workflow operations through the interceptors to an inner context."""
+
+    def __init__(
+        self, inner: _InMemoryWorkflowContext, factory: WorkflowInterceptorFactory
+    ) -> None:
+        super().__init__(factory(inner))
+        self._inner = inner
+
+    def info(self) -> WorkflowInfo:
+        return self._inner.info()
+
+    def data_converter(self) -> DataConverter:
+        return self._inner.data_converter()
+
+    def is_cancel_requested(self) -> bool:
+        return self._inner.is_cancel_requested()
+
+
 class _Execution:
     """Holds the in-memory state machine for a single workflow execution."""
 
@@ -393,8 +400,8 @@ class _Execution:
         # execution owns the DataConverter and decodes inputs / encodes outputs
         # at the boundary (mirroring the production WorkflowEngine).
         self._instance = WorkflowInstance(self._loop, workflow_definition)
-        self._context: WorkflowContext = env._workflow_interceptor_factory(
-            _InMemoryWorkflowContext(env, info)
+        self._context = _InterceptedWorkflowContext(
+            _InMemoryWorkflowContext(env, info), env._workflow_interceptor_factory
         )
         self._headers = dict(headers)
         self.completed: bool = False
@@ -976,8 +983,8 @@ class TestWorkflowEnvironment:
         async def _body() -> Any:
             instance = definition.cls()
             run_method = definition.get_run_method(instance)
-            child_ctx = self._workflow_interceptor_factory(
-                _InMemoryWorkflowContext(self, info)
+            child_ctx = _InterceptedWorkflowContext(
+                _InMemoryWorkflowContext(self, info), self._workflow_interceptor_factory
             )
             with _activate_workflow_context(child_ctx):
                 with extract_headers(self._context_propagators, child_headers):

@@ -1,19 +1,15 @@
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import (
     Any,
-    Callable,
-    Mapping,
     Type,
     Unpack,
 )
 
 from cadence.data_converter import DataConverter
+from cadence.workflow._interceptor import WorkflowInterceptor
 from cadence.workflow._types import (
-    ActivityOptions,
-    ChildWorkflowFuture,
     ChildWorkflowOptions,
     ResultType,
     SearchAttributeType,
@@ -41,7 +37,12 @@ class WorkflowInfo:
     ) = None
 
 
-class WorkflowContext(ABC):
+class WorkflowContext(WorkflowInterceptor, ABC):
+    """State and operations of the running workflow.
+
+    Workflows should prefer using the standalone functions rather than operating on the WorkflowContext.
+    """
+
     _var: ContextVar["WorkflowContext"] = ContextVar("workflow")
 
     @abstractmethod
@@ -51,91 +52,19 @@ class WorkflowContext(ABC):
     def data_converter(self) -> DataConverter: ...
 
     @abstractmethod
-    async def execute_activity(
-        self,
-        activity: str,
-        result_type: Type[ResultType],
-        *args: Any,
-        **kwargs: Unpack[ActivityOptions],
-    ) -> ResultType: ...
+    def is_cancel_requested(self) -> bool: ...
 
-    @abstractmethod
     async def execute_child_workflow(
         self,
         workflow_type: str,
         result_type: Type[ResultType],
         *args: Any,
         **kwargs: Unpack[ChildWorkflowOptions],
-    ) -> ResultType: ...
-
-    @abstractmethod
-    async def start_child_workflow(
-        self,
-        workflow_type: str,
-        result_type: Type[ResultType],
-        *args: Any,
-        **kwargs: Unpack[ChildWorkflowOptions],
-    ) -> "ChildWorkflowFuture[ResultType]": ...
-
-    @abstractmethod
-    async def signal_child_workflow(
-        self,
-        child_workflow_id: str,
-        signal_name: str,
-        *args: Any,
-    ) -> None: ...
-
-    @abstractmethod
-    async def signal_external_workflow(
-        self,
-        workflow_id: str,
-        signal_name: str,
-        *args: Any,
-        run_id: str = "",
-        domain: str = "",
-    ) -> None: ...
-
-    @abstractmethod
-    async def start_timer(self, duration: timedelta) -> None: ...
-
-    @abstractmethod
-    async def wait_condition(self, predicate: Callable[[], bool]) -> None: ...
-
-    @abstractmethod
-    def side_effect(
-        self,
-        fn: Callable[[], ResultType],
-        result_type: Type[ResultType],
-    ) -> ResultType: ...
-
-    @abstractmethod
-    def mutable_side_effect(
-        self,
-        id: str,
-        fn: Callable[[], ResultType],
-        result_type: Type[ResultType],
-        updated: Callable[[ResultType, ResultType], bool],
-    ) -> ResultType: ...
-
-    @abstractmethod
-    def get_version(
-        self,
-        change_id: str,
-        min_supported: int,
-        max_supported: int,
-    ) -> int: ...
-
-    @abstractmethod
-    def upsert_search_attributes(
-        self, attributes: Mapping[str, SearchAttributeType | list[SearchAttributeType]]
-    ) -> None: ...
-
-    @abstractmethod
-    def is_cancel_requested(self) -> bool: ...
-
-    def inject_propagated_headers(self) -> dict[str, bytes]:
-        """Return headers to attach to outbound workflow decisions."""
-        return {}
+    ) -> ResultType:
+        future = await self.start_child_workflow(
+            workflow_type, result_type, *args, **kwargs
+        )
+        return await future
 
     @staticmethod
     def is_set() -> bool:

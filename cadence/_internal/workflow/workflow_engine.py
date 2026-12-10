@@ -1,12 +1,13 @@
 import logging
 import traceback
+from contextlib import contextmanager
 from asyncio import CancelledError, InvalidStateError
 from dataclasses import dataclass
 from functools import singledispatchmethod
-from typing import List, Mapping, Optional, Sequence
+from typing import Iterator, List, Mapping, Optional, Sequence
 
 from cadence._internal.context import extract_headers, set_header_from_dict
-from cadence._internal.workflow.context import Context, _activate_workflow_context
+from cadence._internal.workflow.decision_interceptor import DecisionInterceptor
 from cadence._internal.workflow.decision_events_iterator import DecisionEventsIterator
 from cadence._internal.workflow.deterministic_event_loop import (
     DeterministicEventLoop,
@@ -36,7 +37,9 @@ from cadence.api.v1.query_pb2 import (
 from cadence.api.v1.tasklist_pb2 import TaskList
 from cadence.error import ContinueAsNewError
 from cadence.context import ContextPropagator
+from cadence.data_converter import DataConverter
 from cadence.workflow import (
+    WorkflowCancellationInfo,
     WorkflowContext,
     WorkflowDefinition,
     WorkflowInfo,
@@ -52,7 +55,13 @@ class DecisionResult:
     query_result: Optional[WorkflowQueryResult] = None
 
 
-class WorkflowEngine:
+class WorkflowEngine(WorkflowContext):
+    """Runs a workflow execution from its history.
+
+    Also serves as the WorkflowContext exposed to workflow code. Operations pass
+    through the configured interceptors and end at DecisionInterceptor.
+    """
+
     def __init__(
         self,
         info: WorkflowInfo,
@@ -63,7 +72,6 @@ class WorkflowEngine:
     ):
         self._event_loop = DeterministicEventLoop()
         self._decision_manager = DecisionManager(self._event_loop)
-        self._data_converter = info.data_converter
         self._workflow_definition = workflow_definition
         self._workflow_instance = WorkflowInstance(
             self._event_loop,
@@ -71,15 +79,24 @@ class WorkflowEngine:
         )
         self._context_propagators = tuple(context_propagators)
         self._headers = dict(headers) if headers is not None else {}
-        self._context = Context(info, self._decision_manager, self._context_propagators)
-        # The context exposed to workflow code.
-        # WorkflowEngine uses _context instead as we have additional internal functions that
-        # aren't interceptable.
-        self._workflow_context: WorkflowContext = (
-            workflow_interceptor_factory(self._context)
-            if workflow_interceptor_factory
-            else self._context
+        self._decisions = DecisionInterceptor(
+            info, self._decision_manager, self._context_propagators
         )
+        super().__init__(
+            workflow_interceptor_factory(self._decisions)
+            if workflow_interceptor_factory
+            else self._decisions
+        )
+        self._cancellation_info: WorkflowCancellationInfo | None = None
+
+    def info(self) -> WorkflowInfo:
+        return self._decisions.info()
+
+    def data_converter(self) -> DataConverter:
+        return self.info().data_converter
+
+    def is_cancel_requested(self) -> bool:
+        return self._cancellation_info is not None
 
     def process_decision(
         self,
@@ -99,15 +116,15 @@ class WorkflowEngine:
             DecisionResult containing the list of decisions
         """
         # Activate workflow context for the entire decision processing
-        with _activate_workflow_context(self._workflow_context):
+        with _activate_workflow_context(self):
             with extract_headers(self._context_propagators, self._headers):
                 # Log decision task processing start with full context (matches Java ReplayDecisionTaskHandler)
                 logger.info(
                     "Processing decision task for workflow",
                     extra={
-                        "workflow_type": self._context.info().workflow_type,
-                        "workflow_id": self._context.info().workflow_id,
-                        "run_id": self._context.info().workflow_run_id,
+                        "workflow_type": self.info().workflow_type,
+                        "workflow_id": self.info().workflow_id,
+                        "run_id": self.info().workflow_run_id,
                         "query": query.query_type if query else None,
                     },
                 )
@@ -116,7 +133,7 @@ class WorkflowEngine:
                 events_iterator = DecisionEventsIterator(events)
 
                 # Process decision events using iterator-driven approach
-                self._process_decision_events(self._context, events_iterator)
+                self._process_decision_events(events_iterator)
 
                 if query:
                     return self._execute_query(query)
@@ -134,13 +151,13 @@ class WorkflowEngine:
                 f"Known types: {list(self._workflow_definition.queries.keys())}"
             )
 
-        args = query_def.params_from_payload(self._data_converter, query.query_args)
+        args = query_def.params_from_payload(self.data_converter(), query.query_args)
         result = self._workflow_instance.handle_query(query_def, args)
         return DecisionResult(
             decisions=[],
             query_result=WorkflowQueryResult(
                 result_type=QUERY_RESULT_TYPE_ANSWERED,
-                answer=self._data_converter.to_data([result]),
+                answer=self.data_converter().to_data([result]),
             ),
         )
 
@@ -149,7 +166,6 @@ class WorkflowEngine:
 
     def _process_decision_events(
         self,
-        ctx: Context,
         events_iterator: DecisionEventsIterator,
     ) -> None:
         """
@@ -166,16 +182,13 @@ class WorkflowEngine:
             logger.debug(
                 "Processing decision events batch",
                 extra={
-                    "workflow_id": ctx.info().workflow_id,
+                    "workflow_id": self.info().workflow_id,
                     "markers_count": len(decision_events.markers),
                     "replay_mode": decision_events.replay,
                     "replay_time": decision_events.replay_current_time,
                 },
             )
 
-            # Update context with replay information
-            ctx.set_replay_mode(decision_events.replay)
-            ctx.set_replay_current_time(decision_events.replay_current_time)
             with self._decision_manager.track_nondeterminism(
                 decision_events.replay, decision_events.output
             ):
@@ -203,14 +216,12 @@ class WorkflowEngine:
             result = self._workflow_instance.get_result()
             return Decision(
                 complete_workflow_execution_decision_attributes=CompleteWorkflowExecutionDecisionAttributes(
-                    result=self._data_converter.to_data([result]),
+                    result=self.data_converter().to_data([result]),
                 )
             )
         except CancelledError as e:
             details = (
-                self._context.data_converter().to_data(list(e.args))
-                if e.args
-                else Payload()
+                self.data_converter().to_data(list(e.args)) if e.args else Payload()
             )
             return Decision(
                 cancel_workflow_execution_decision_attributes=CancelWorkflowExecutionDecisionAttributes(
@@ -221,11 +232,11 @@ class WorkflowEngine:
             raise
         except ContinueAsNewError as e:
             # Use execution's workflow type and task list when not overridden
-            info = self._context.info()
+            info = self.info()
             attrs = ContinueAsNewWorkflowExecutionDecisionAttributes(
                 workflow_type=WorkflowType(name=e.workflow_type or info.workflow_type),
                 task_list=TaskList(name=e.task_list or info.workflow_task_list),
-                input=self._data_converter.to_data(list(e.workflow_args)),
+                input=self.data_converter().to_data(list(e.workflow_args)),
             )
             if e.execution_start_to_close_timeout is not None:
                 attrs.execution_start_to_close_timeout.FromTimedelta(
@@ -275,7 +286,7 @@ class WorkflowEngine:
         self, attrs: WorkflowExecutionStartedEventAttributes, event: HistoryEvent
     ) -> None:
         args = self._workflow_definition.run_signature.params_from_payload(
-            self._data_converter, attrs.input
+            self.data_converter(), attrs.input
         )
         self._workflow_instance.start(args)
 
@@ -292,7 +303,7 @@ class WorkflowEngine:
             return
 
         try:
-            args = signal_def.params_from_payload(self._data_converter, attrs.input)
+            args = signal_def.params_from_payload(self.data_converter(), attrs.input)
         except Exception as e:
             logger.warning(
                 "Failed to decode payload for signal '%s', dropping: %s",
@@ -309,8 +320,21 @@ class WorkflowEngine:
         attrs: WorkflowExecutionCancelRequestedEventAttributes,
         event: HistoryEvent,
     ) -> None:
-        info = self._context.request_cancel(attrs)
-        self._workflow_instance.request_cancel(info)
+        self._cancellation_info = WorkflowCancellationInfo(
+            cause=attrs.cause,
+            identity=attrs.identity,
+            request_id=attrs.request_id,
+        )
+        self._workflow_instance.request_cancel(self._cancellation_info)
+
+
+@contextmanager
+def _activate_workflow_context(ctx: WorkflowContext) -> Iterator[WorkflowContext]:
+    token = WorkflowContext._var.set(ctx)
+    try:
+        yield ctx
+    finally:
+        WorkflowContext._var.reset(token)
 
 
 def _outcome_from_decision(decision: Decision) -> Optional[str]:

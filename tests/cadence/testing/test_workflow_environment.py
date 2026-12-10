@@ -14,6 +14,7 @@ from cadence.testing import TestWorkflowEnvironment
 from cadence.worker import Registry
 from cadence.workflow import (
     ActivityOptions,
+    ChildWorkflowFuture,
     ChildWorkflowOptions,
     ResultType,
     WorkflowContext,
@@ -198,8 +199,24 @@ class ParentOfActivityWorkflow:
         )
 
 
+@registry.workflow
+class ParentOfTimerWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return await workflow.execute_child_workflow(
+            "TimerWorkflow",
+            str,
+            execution_start_to_close_timeout=timedelta(hours=2),
+        )
+
+
 def _prefix(args: tuple[Any, ...]) -> tuple[Any, ...]:
     return tuple(f"intercepted-{a}" if isinstance(a, str) else a for a in args)
+
+
+class HalvingTimerInterceptor(WorkflowInterceptor):
+    async def start_timer(self, duration: timedelta) -> None:
+        await super().start_timer(duration / 2)
 
 
 class PrefixingInterceptor(WorkflowInterceptor):
@@ -214,14 +231,14 @@ class PrefixingInterceptor(WorkflowInterceptor):
             activity, result_type, *_prefix(args), **kwargs
         )
 
-    async def execute_child_workflow(
+    async def start_child_workflow(
         self,
         workflow_type: str,
         result_type: Type[ResultType],
         *args: Any,
         **kwargs: Unpack[ChildWorkflowOptions],
-    ) -> ResultType:
-        return await super().execute_child_workflow(
+    ) -> ChildWorkflowFuture[ResultType]:
+        return await super().start_child_workflow(
             workflow_type, result_type, *_prefix(args), **kwargs
         )
 
@@ -359,6 +376,15 @@ async def test_signal_child_workflow_routes_by_id(env: TestWorkflowEnvironment):
 
 
 @pytest.mark.asyncio
+async def test_child_timer_advances_shared_clock(env: TestWorkflowEnvironment):
+    before = env.now()
+    await env.client.start_workflow("ParentOfTimerWorkflow", task_list="tl")
+
+    assert env.get_workflow_result(str) == "done"
+    assert env.now() - before == timedelta(hours=1)
+
+
+@pytest.mark.asyncio
 async def test_signal_external_unknown_workflow_is_dropped(
     env: TestWorkflowEnvironment,
 ):
@@ -454,3 +480,14 @@ async def test_workflow_interceptor_wraps_root_and_child_workflows():
         assert (
             env.get_workflow_result(str) == "workflow:hello intercepted-intercepted-x"
         )
+
+
+@pytest.mark.asyncio
+async def test_workflow_interceptor_intercepts_timers():
+    with TestWorkflowEnvironment(
+        registry, workflow_interceptor_factory=HalvingTimerInterceptor
+    ) as env:
+        before = env.now()
+        await env.client.start_workflow("TimerWorkflow", task_list="tl")
+        assert env.get_workflow_result(str) == "done"
+        assert env.now() - before == timedelta(minutes=30)

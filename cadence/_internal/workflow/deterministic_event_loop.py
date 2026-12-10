@@ -5,11 +5,13 @@ import logging
 import collections
 import asyncio.events as events
 import threading
+from datetime import timedelta
 from typing import Callable, Any, TypeVar, Coroutine, Awaitable, Generator, NoReturn
 from typing_extensions import Unpack, TypeVarTuple
 
 from cadence._internal.workflow.clock import WorkflowClock
 from cadence._internal.workflow.waiter import Waiter
+from cadence.workflow import WorkflowContext
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +51,34 @@ _Ts = TypeVarTuple("_Ts")
 _T = TypeVar("_T")
 
 
+class _WorkflowTimerHandle(TimerHandle):
+    """A TimerHandle backed by a workflow timer. Cancelling it cancels the timer."""
+
+    def __init__(
+        self,
+        when: float,
+        callback: Callable[..., Any],
+        args: tuple[Any, ...],
+        loop: "DeterministicEventLoop",
+        context: Context | None,
+        timer: Task[None],
+    ) -> None:
+        super().__init__(when, callback, args, loop, context)
+        self._timer = timer
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+        # Skip TimerHandle.cancel, which notifies the loop through a private hook.
+        Handle.cancel(self)
+
+
 class DeterministicEventLoop(AbstractEventLoop):
     """
-    This is a basic FIFO implementation of event loop that does not allow I/O or timer operations.
+    This is a basic FIFO implementation of event loop that does not allow I/O operations.
     As a result, it's theoretically deterministic. This event loop is not useful directly without async events processing inside the loop.
+
+    Timers (call_later/call_at) are workflow timers: they go through the current
+    WorkflowContext and fire based on workflow time.
 
     Code is mostly copied from asyncio.BaseEventLoop without I/O or timer operations.
     """
@@ -273,7 +299,7 @@ class DeterministicEventLoop(AbstractEventLoop):
     def time(self) -> float:
         return self._clock.now().timestamp()
 
-    # Timer operations - not supported for deterministic execution
+    # Timer operations - implemented as workflow timers
 
     def call_later(  # type: ignore[override]
         self,
@@ -282,7 +308,14 @@ class DeterministicEventLoop(AbstractEventLoop):
         *args: Any,
         context: Context | None = None,
     ) -> TimerHandle:
-        raise NotImplementedError("Timers not supported in deterministic event loop")
+        timer = self.create_task(
+            WorkflowContext.get().start_timer(timedelta(seconds=delay))
+        )
+        handle = _WorkflowTimerHandle(
+            self.time() + delay, callback, args, self, context, timer
+        )
+        timer.add_done_callback(lambda t: self._on_timer_done(t, handle))
+        return handle
 
     def call_at(  # type: ignore[override]
         self,
@@ -291,7 +324,18 @@ class DeterministicEventLoop(AbstractEventLoop):
         *args: Any,
         context: Context | None = None,
     ) -> TimerHandle:
-        raise NotImplementedError("Timers not supported in deterministic event loop")
+        return self.call_later(when - self.time(), callback, *args, context=context)
+
+    def _on_timer_done(self, timer: Task[None], handle: TimerHandle) -> None:
+        if timer.cancelled():
+            return
+        if (error := timer.exception()) is not None:
+            failure = FatalDecisionError("workflow timer failed")
+            failure.__cause__ = error
+            self.fail_decision(failure)
+            return
+        if not handle.cancelled():
+            self._ready.append(handle)
 
     # Thread operations - not supported
     def call_soon_threadsafe(  # type: ignore[override]

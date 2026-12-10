@@ -6,7 +6,13 @@ from typing import Any, List, Mapping
 
 import pytest
 from cadence.api.v1.common_pb2 import ActivityType, Header, Payload, WorkflowType
-from cadence.api.v1.decision_pb2 import CancelWorkflowExecutionDecisionAttributes
+from google.protobuf.duration_pb2 import Duration
+from cadence.api.v1.decision_pb2 import (
+    CancelTimerDecisionAttributes,
+    CancelWorkflowExecutionDecisionAttributes,
+    Decision,
+    StartTimerDecisionAttributes,
+)
 from cadence.api.v1.history_pb2 import (
     ActivityTaskScheduledEventAttributes,
     DecisionTaskCompletedEventAttributes,
@@ -196,6 +202,30 @@ class RecordTimeWorkflow:
         await workflow.sleep(timedelta(seconds=5))
         self.times.append((workflow.now(), asyncio.get_running_loop().time()))
         await workflow.wait_condition(lambda: False)
+
+
+class AsyncioSleepWorkflow:
+    times: list[float] = []
+
+    @workflow.run
+    async def run(self):
+        self.times.append(asyncio.get_running_loop().time())
+        await asyncio.sleep(5)
+        self.times.append(asyncio.get_running_loop().time())
+        await workflow.wait_condition(lambda: False)
+
+
+class AsyncioTimeoutWorkflow:
+    @workflow.run
+    async def run(self):
+        async with asyncio.timeout(10):
+            await workflow.sleep(timedelta(seconds=5))
+        await workflow.wait_condition(lambda: False)
+
+
+class FailingTimerInterceptor(WorkflowInterceptor):
+    async def start_timer(self, duration: timedelta) -> None:
+        raise ValueError("no timers")
 
 
 class RewritingUpsertInterceptor(WorkflowInterceptor):
@@ -605,6 +635,108 @@ class TestWorkflowEngine:
         assert RecordTimeWorkflow.times == [
             (datetime.fromtimestamp(3, tz=timezone.utc), 3.0),
             (datetime.fromtimestamp(3, tz=timezone.utc), 3.0),
+        ]
+
+    def test_asyncio_sleep_starts_workflow_timer(self):
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                AsyncioSleepWorkflow,
+                WorkflowDefinitionOptions(name="asyncio_sleep_workflow"),
+            )
+        )
+
+        decision_result = workflow_engine.process_decision(_start_events())
+
+        assert decision_result.decisions == [
+            Decision(
+                start_timer_decision_attributes=StartTimerDecisionAttributes(
+                    timer_id="0", start_to_fire_timeout=Duration(seconds=5)
+                )
+            )
+        ]
+
+    def test_asyncio_sleep_resumes_when_timer_fires(self):
+        AsyncioSleepWorkflow.times = []
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                AsyncioSleepWorkflow,
+                WorkflowDefinitionOptions(name="asyncio_sleep_workflow"),
+            )
+        )
+
+        workflow_engine.process_decision(_timer_fired_history())
+
+        assert AsyncioSleepWorkflow.times == [3.0, 8.0]
+
+    def test_asyncio_timer_failure_fails_decision(self):
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                AsyncioSleepWorkflow,
+                WorkflowDefinitionOptions(name="asyncio_sleep_workflow"),
+            ),
+            FailingTimerInterceptor,
+        )
+
+        with pytest.raises(FatalDecisionError, match="workflow timer failed") as exc:
+            workflow_engine.process_decision(_start_events())
+
+        assert isinstance(exc.value.__cause__, ValueError)
+
+    def test_asyncio_timeout_cancels_workflow_timer(self):
+        workflow_engine = create_workflow_engine(
+            WorkflowDefinition.wrap(
+                AsyncioTimeoutWorkflow,
+                WorkflowDefinitionOptions(name="asyncio_timeout_workflow"),
+            )
+        )
+        # workflow.sleep starts timer "0", then the timeout starts timer "1".
+        # Timer "0" fires first, so the timeout's timer is cancelled.
+        history = [
+            *_start_events(),
+            _event(
+                4,
+                decision_task_completed_event_attributes=DecisionTaskCompletedEventAttributes(
+                    scheduled_event_id=2, started_event_id=3
+                ),
+            ),
+            _event(
+                5,
+                timer_started_event_attributes=TimerStartedEventAttributes(
+                    timer_id="0", decision_task_completed_event_id=4
+                ),
+            ),
+            _event(
+                6,
+                timer_started_event_attributes=TimerStartedEventAttributes(
+                    timer_id="1", decision_task_completed_event_id=4
+                ),
+            ),
+            _event(
+                7,
+                timer_fired_event_attributes=TimerFiredEventAttributes(
+                    timer_id="0", started_event_id=5
+                ),
+            ),
+            _event(
+                8,
+                decision_task_scheduled_event_attributes=DecisionTaskScheduledEventAttributes(),
+            ),
+            _event(
+                9,
+                decision_task_started_event_attributes=DecisionTaskStartedEventAttributes(
+                    scheduled_event_id=8
+                ),
+            ),
+        ]
+
+        decision_result = workflow_engine.process_decision(history)
+
+        assert decision_result.decisions == [
+            Decision(
+                cancel_timer_decision_attributes=CancelTimerDecisionAttributes(
+                    timer_id="1"
+                )
+            )
         ]
 
     def test_fatal_decision_error_in_task_group_fails_decision(self):

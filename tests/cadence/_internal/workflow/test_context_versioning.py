@@ -18,7 +18,6 @@ from cadence._internal.workflow.statemachine.marker_state_machine import (
     marker_decision_id,
 )
 from cadence._internal.workflow.versioning import encode_version_marker_details
-from cadence.testing._workflow_environment import _InMemoryWorkflowContext
 from cadence.api.v1 import decision, history
 from cadence.api.v1.common_pb2 import Header, Payload
 from cadence.data_converter import DefaultDataConverter
@@ -27,7 +26,6 @@ from cadence.workflow import (
     DEFAULT_VERSION,
     WorkflowInfo,
     get_version,
-    upsert_search_attributes,
 )
 
 
@@ -322,60 +320,6 @@ def test_get_version_marker_codec_does_not_use_custom_data_converter():
     converter.from_data.assert_not_called()
 
 
-def test_in_memory_context_selects_max_version():
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-
-    assert context.get_version("change", DEFAULT_VERSION, 2) == 2
-    assert context.info().search_attributes == {
-        CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-2"]
-    }
-
-
-def test_in_memory_context_upserts_all_change_versions_newest_first():
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-
-    assert (
-        context.get_version("old-change", DEFAULT_VERSION, DEFAULT_VERSION)
-        == DEFAULT_VERSION
-    )
-    assert context.get_version("new-change", 1, 2) == 2
-
-    assert context.info().search_attributes == {
-        CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: [
-            "new-change-2",
-            "old-change--1",
-        ]
-    }
-
-
-def test_in_memory_context_rejects_unserializable_search_attributes():
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-
-    with pytest.raises(Exception):
-        context.upsert_search_attributes({"bad": object()})  # type: ignore[dict-item]
-    assert context.info().search_attributes is None
-
-
-def test_in_memory_context_rejects_reserved_change_version_search_attribute():
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-
-    with _activate_workflow_context(context):
-        with pytest.raises(ValueError, match="reserved for workflow versioning"):
-            upsert_search_attributes(
-                {CADENCE_CHANGE_VERSION_SEARCH_ATTRIBUTE: ["change-1"]}
-            )
-
-    assert context.info().search_attributes is None
-
-
-def test_in_memory_context_revalidates_cached_version():
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-    assert context.get_version("change", DEFAULT_VERSION, 2) == 2
-
-    with pytest.raises(FatalDecisionError, match="version 2"):
-        context.get_version("change", 3, 4)
-
-
 @pytest.mark.parametrize("change_id", [None, True, 1, b"change"])
 def test_production_context_requires_a_non_empty_string_change_id(change_id: object):
     context, manager = _context()
@@ -384,14 +328,6 @@ def test_production_context_requires_a_non_empty_string_change_id(change_id: obj
         context.get_version(change_id, 1, 2)  # type: ignore[arg-type]
 
     assert manager.state_machines == {}
-
-
-@pytest.mark.parametrize("change_id", [None, True, 1, b"change"])
-def test_in_memory_context_requires_a_non_empty_string_change_id(change_id: object):
-    context = _InMemoryWorkflowContext(MagicMock(), _info())
-
-    with pytest.raises(ValueError, match="non-empty str"):
-        context.get_version(change_id, 1, 2)  # type: ignore[arg-type]
 
 
 def test_public_get_version_dispatches_through_context():

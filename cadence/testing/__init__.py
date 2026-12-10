@@ -2,9 +2,8 @@
 
 * :class:`TestServer` is an in-process fake of the Cadence server with virtual
   time. The real ``Client`` and ``Worker`` run against it.
-* :class:`TestWorkflowEnvironment` runs workflow code directly, without a
-  server, exposing a :class:`MockClient` that implements the public ``Client``
-  interface.
+* :class:`TestWorkflowEnvironment` runs a registry's workflows on a
+  ``TestServer``, with optional activity mocks.
 """
 
 from cadence.testing._activity_environment import (

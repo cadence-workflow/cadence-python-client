@@ -21,6 +21,7 @@ from cadence.api.v1.decision_pb2 import (
     ScheduleActivityTaskDecisionAttributes,
 )
 from cadence.api.v1.history_pb2 import EVENT_FILTER_TYPE_CLOSE_EVENT, HistoryEvent
+from cadence.api.v1.query_pb2 import WorkflowQuery
 from cadence.api.v1.service_worker_pb2 import (
     PollForActivityTaskRequest,
     PollForActivityTaskResponse,
@@ -32,6 +33,7 @@ from cadence.api.v1.service_worker_pb2 import (
 )
 from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryRequest,
+    QueryWorkflowRequest,
     TerminateWorkflowExecutionRequest,
 )
 from cadence.api.v1.tasklist_pb2 import TaskList
@@ -495,3 +497,28 @@ async def test_cancel_requested_activity_is_not_retried(server: TestServer):
 
     (failed,) = _events(await _history(client, execution), "activity_task_failed")
     assert failed.activity_task_failed_event_attributes.failure.reason == "boom"
+
+
+async def test_cancelled_query_frees_the_decision_slot(server: TestServer):
+    client = server.client
+    execution = await _start_manual(client)
+    await _decide(client)
+    # The stub returns an awaitable call rather than a coroutine.
+    query = asyncio.ensure_future(
+        client.workflow_stub.QueryWorkflow(
+            QueryWorkflowRequest(
+                domain=client.domain,
+                workflow_execution=execution,
+                query=WorkflowQuery(query_type="state"),
+            )
+        )
+    )
+    assert (await _poll_decision(client)).HasField("query")
+
+    # The caller gives up after a worker has taken the query task.
+    await _cancel(query)
+
+    await _poke(client, execution)
+    async with asyncio.timeout(5):
+        second = await _poll_decision(client)
+    assert not second.HasField("query")

@@ -1,4 +1,6 @@
+import json
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
 
 import grpc
@@ -207,3 +209,61 @@ class TestOpenTelemetryGrpcCompatibility:
             assert execution.run_id
         finally:
             await client.close()
+
+
+async def _start_workflow_metadata(
+    make_client: Callable[[str], Client],
+) -> dict[str, str]:
+    received_metadata: dict[str, str] = {}
+
+    class _MetadataCapturingServicer(WorkflowAPIServicer):
+        async def StartWorkflowExecution(self, request, context):
+            for key, value in context.invocation_metadata():
+                received_metadata[key] = value
+            return StartWorkflowExecutionResponse(run_id=str(uuid.uuid4()))
+
+    server = grpc.aio.server()
+    add_WorkflowAPIServicer_to_server(_MetadataCapturingServicer(), server)
+    port = server.add_insecure_port("localhost:0")
+    await server.start()
+    try:
+        client = make_client(f"localhost:{port}")
+        try:
+            await client.start_workflow(
+                "MyWorkflow",
+                task_list="test-tl",
+                execution_start_to_close_timeout=timedelta(minutes=10),
+            )
+        finally:
+            await client.close()
+    finally:
+        await server.stop(grace=0)
+    return received_metadata
+
+
+class TestFeatureFlags:
+    @pytest.mark.asyncio
+    async def test_feature_flags_reach_the_server(self):
+        metadata = await _start_workflow_metadata(
+            lambda target: Client(
+                domain="test-domain",
+                target=target,
+                feature_flags={"autoforwarding_enabled": True},
+            )
+        )
+
+        assert json.loads(metadata["cadence-client-feature-flags"]) == {
+            "WorkflowExecutionAlreadyCompletedErrorEnabled": False,
+            "autoforwardingEnabled": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_feature_flags_default_to_off(self):
+        metadata = await _start_workflow_metadata(
+            lambda target: Client(domain="test-domain", target=target)
+        )
+
+        assert json.loads(metadata["cadence-client-feature-flags"]) == {
+            "WorkflowExecutionAlreadyCompletedErrorEnabled": False,
+            "autoforwardingEnabled": False,
+        }

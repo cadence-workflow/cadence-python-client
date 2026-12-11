@@ -1,3 +1,4 @@
+import functools
 from datetime import timedelta
 from typing import Any, Mapping, Type, Unpack
 
@@ -15,7 +16,15 @@ from cadence.workflow import (
     WorkflowContext,
     WorkflowInterceptor,
 )
-from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
+from tests.integration_tests.helper import (
+    CadenceHelper,
+    DOMAIN_NAME,
+    requires_cadence_server,
+)
+
+pytestmark = requires_cadence_server(
+    "TestServer doesn't support child workflows or continue-as-new yet"
+)
 
 registry = Registry()
 
@@ -89,7 +98,9 @@ class RewritingInterceptor(WorkflowInterceptor):
 
 async def test_interceptor_rewrites_workflow_operations(helper: CadenceHelper):
     intercepting_helper = CadenceHelper(
-        {**helper.options, "workflow_interceptor_factory": RewritingInterceptor},
+        functools.partial(
+            helper.client, workflow_interceptor_factory=RewritingInterceptor
+        ),
         helper.test_name,
         helper.fspath,
     )

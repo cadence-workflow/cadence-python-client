@@ -11,7 +11,13 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryResponse,
 )
 from cadence.api.v1.workflow_pb2 import TIMEOUT_TYPE_HEARTBEAT
-from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
+from tests.integration_tests.helper import (
+    CadenceHelper,
+    DOMAIN_NAME,
+    requires_cadence_server,
+)
+
+pytestmark = requires_cadence_server("TestServer doesn't support activities yet")
 
 registry = Registry()
 

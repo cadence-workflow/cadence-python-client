@@ -219,7 +219,7 @@ async def test_langgraph_approval_flow(helper: CadenceHelper) -> None:
                 pass
             await asyncio.sleep(0.2)
 
-        assert prompt == {"prompt": "Approve order-42:prepared?"}
+        assert prompt == {"value": {"prompt": "Approve order-42:prepared?"}}
 
         await worker.client.signal_workflow(
             execution.workflow_id,

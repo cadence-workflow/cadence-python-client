@@ -286,7 +286,7 @@ async def test_workflow_in_memory_approval_and_falsy_resume() -> None:
         "langgraph_pending_interrupt",
         result_type=dict,
     )
-    assert pending == {"prompt": "Approve order-2:prepared?"}
+    assert pending == {"value": {"prompt": "Approve order-2:prepared?"}}
 
     await env.client.signal_workflow(
         execution.workflow_id, "", "langgraph_resume", False
@@ -296,6 +296,45 @@ async def test_workflow_in_memory_approval_and_falsy_resume() -> None:
     assert result == {
         "text": "order-2:prepared:done(False)",
         "approved": False,
+    }
+
+
+async def test_workflow_pending_interrupt_distinguishes_none_payload() -> None:
+    async def wait_step(state: _ApprovalState) -> dict[str, Any]:
+        return {"approved": interrupt(None)}
+
+    builder = StateGraph(_ApprovalState)
+    builder.add_node("wait_step", wait_step)
+    builder.add_edge(START, "wait_step")
+    builder.add_edge("wait_step", END)
+
+    registry = Registry()
+    registry.register_activities(LangGraphActivities(graphs={"none_prompt": builder}))
+    registry.workflow(LangGraphWorkflow)
+
+    env = TestWorkflowEnvironment(registry)
+    execution = await env.client.start_workflow(
+        "LangGraphWorkflow",
+        "none_prompt",
+        {"text": "order-3", "approved": None},
+        task_list="tl",
+    )
+    assert not env.is_workflow_completed(execution.workflow_id)
+    pending = await env.client.query_workflow(
+        execution.workflow_id,
+        "",
+        "langgraph_pending_interrupt",
+        result_type=dict,
+    )
+    assert pending == {"value": None}
+
+    await env.client.signal_workflow(
+        execution.workflow_id, "", "langgraph_resume", "go"
+    )
+    assert env.is_workflow_completed(execution.workflow_id)
+    assert env.get_workflow_result(dict, execution.workflow_id) == {
+        "text": "order-3",
+        "approved": "go",
     }
 
 

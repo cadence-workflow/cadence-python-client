@@ -178,10 +178,10 @@ async def main() -> None:
         )
 
         # Poll the query until the graph pauses for approval
-        prompt = None
-        while prompt is None:
+        pending = None
+        while pending is None:
             try:
-                prompt = await worker.client.query_workflow(
+                pending = await worker.client.query_workflow(
                     approval_exec.workflow_id,
                     approval_exec.run_id,
                     "langgraph_pending_interrupt",
@@ -189,9 +189,9 @@ async def main() -> None:
                 )
             except Exception:
                 pass
-            if prompt is None:
+            if pending is None:
                 await asyncio.sleep(0.2)
-        print("Pending approval:", prompt)
+        print("Pending approval:", pending["value"])
 
         # Send the approval signal
         await worker.client.signal_workflow(

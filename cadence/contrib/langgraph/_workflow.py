@@ -33,16 +33,17 @@ DEFAULT_ACTIVITY_OPTIONS: ActivityOptions = {
 class LangGraphWorkflow:
     """Prebuilt workflow that runs a LangGraph ``StateGraph`` inside an activity.
 
-    When the graph pauses at an ``interrupt()``, the workflow exposes the prompt
-    via the ``langgraph_pending_interrupt`` query and waits for a
-    ``langgraph_resume`` signal carrying the approval answer. Subclass and
-    override ``activity_options`` to customize timeouts or the retry policy.
+    When the graph pauses at an ``interrupt()``, the ``langgraph_pending_interrupt``
+    query returns ``{"value": <prompt>}`` (and ``None`` when not paused), and the
+    workflow waits for a ``langgraph_resume`` signal carrying the approval answer.
+    Subclass and override ``activity_options`` to customize timeouts or the retry
+    policy.
     """
 
     activity_options: ActivityOptions = DEFAULT_ACTIVITY_OPTIONS
 
     def __init__(self) -> None:
-        self._pending: Any = None
+        self._pending: dict[str, Any] | None = None
         self._answers: list[Any] = []
 
     @workflow.run
@@ -60,7 +61,7 @@ class LangGraphWorkflow:
             if result.snapshot is None:
                 return result.output
 
-            self._pending = result.interrupt
+            self._pending = {"value": result.interrupt}
             await workflow.wait_condition(lambda: len(self._answers) > 0)
             answer = self._answers.pop(0)
             self._pending = None
@@ -76,5 +77,5 @@ class LangGraphWorkflow:
         self._answers.append(answer)
 
     @workflow.query(name="langgraph_pending_interrupt")
-    def pending_interrupt(self) -> Any:
+    def pending_interrupt(self) -> dict[str, Any] | None:
         return self._pending

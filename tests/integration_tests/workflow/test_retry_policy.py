@@ -7,11 +7,7 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryRequest,
     GetWorkflowExecutionHistoryResponse,
 )
-from tests.integration_tests.helper import (
-    CadenceHelper,
-    DOMAIN_NAME,
-    requires_cadence_server,
-)
+from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
 
 registry = Registry()
 
@@ -206,7 +202,6 @@ async def _wait_for_close(
         return response
 
 
-@requires_cadence_server("TestServer doesn't support workflow retries yet")
 async def test_workflow_retries_on_failure(helper: CadenceHelper):
     """Server retries the workflow when retry_policy is set and the run fails.
 

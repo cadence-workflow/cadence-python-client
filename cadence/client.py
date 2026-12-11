@@ -51,6 +51,7 @@ from cadence.api.v1.query_pb2 import (
     WorkflowQuery,
 )
 from cadence.api.v1.service_workflow_pb2 import (
+    FeatureFlags as FeatureFlagsProto,
     RequestCancelWorkflowExecutionRequest,
     QueryWorkflowRequest,
     QueryWorkflowResponse,
@@ -169,6 +170,19 @@ def _validate_and_apply_defaults(
     return options
 
 
+class FeatureFlags(TypedDict, total=False):
+    """Server behaviors the client opts in to. Every flag is off unless set.
+
+    With autoforwarding_enabled, a frontend in a passive cluster forwards the
+    request to the domain's active cluster instead of returning
+    DomainNotActiveError. Task polling is not forwarded, so active-active
+    domains still need workers in every active cluster.
+    """
+
+    workflow_execution_already_completed_error_enabled: bool
+    autoforwarding_enabled: bool
+
+
 class ClientOptions(TypedDict, total=False):
     domain: str
     target: str
@@ -183,6 +197,7 @@ class ClientOptions(TypedDict, total=False):
     interceptors: list[ClientInterceptor]
     context_propagators: Sequence[ContextPropagator]
     workflow_interceptor_factory: WorkflowInterceptorFactory
+    feature_flags: FeatureFlags
 
 
 def _identity(ctx: WorkflowContext) -> WorkflowContext:
@@ -201,6 +216,7 @@ _DEFAULT_OPTIONS: ClientOptions = {
     "interceptors": [],
     "context_propagators": (),
     "workflow_interceptor_factory": _identity,
+    "feature_flags": {},
 }
 
 
@@ -935,7 +951,11 @@ def _validate_and_copy_defaults(options: ClientOptions) -> ClientOptions:
 def _create_channel(options: ClientOptions) -> Channel:
     interceptors: list[Any] = list(options["interceptors"])
     interceptors.append(
-        YarpcMetadataInterceptor(options["service_name"], options["caller_name"])
+        YarpcMetadataInterceptor(
+            options["service_name"],
+            options["caller_name"],
+            FeatureFlagsProto(**options["feature_flags"]),
+        )
     )
     interceptors.append(RetryInterceptor())
     interceptors.append(MetricsInterceptor(options["metrics_emitter"]))

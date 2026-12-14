@@ -14,7 +14,9 @@ from google.protobuf import text_format
 
 from cadence.api.v1 import common_pb2, schedule_pb2, tasklist_pb2
 from cadence.api.v1.service_schedule_pb2 import DescribeScheduleResponse
-from tests.integration_tests.helper import CadenceHelper
+from tests.integration_tests.helper import CadenceHelper, requires_cadence_server
+
+pytestmark = requires_cadence_server("TestServer doesn't implement the Schedule API")
 
 
 def _make_schedule_action() -> schedule_pb2.ScheduleAction:

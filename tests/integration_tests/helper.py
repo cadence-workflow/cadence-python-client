@@ -1,6 +1,9 @@
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 import pathlib
 from typing import AsyncGenerator, Unpack, cast
+
+import pytest
 
 from google.protobuf.proto_json import serialize, parse
 from msgspec import json
@@ -12,9 +15,19 @@ from cadence.worker import WorkerOptions, Worker
 DOMAIN_NAME = "test-domain"
 
 
+def requires_cadence_server(reason: str) -> pytest.MarkDecorator:
+    """Skip unless the tests run against the docker Cadence server."""
+    return pytest.mark.skipif(
+        "not config.getoption('--integration-tests')",
+        reason=f"needs a real Cadence server: {reason}",
+    )
+
+
 class CadenceHelper:
-    def __init__(self, options: ClientOptions, test_name: str, fspath: str) -> None:
-        self.options = options
+    def __init__(
+        self, new_client: Callable[..., Client], test_name: str, fspath: str
+    ) -> None:
+        self._new_client = new_client
         self.test_name = test_name
         self.fspath = fspath
 
@@ -39,5 +52,5 @@ class CadenceHelper:
             as_json = json.encode(serialize(h, preserving_proto_field_name=True))
             fp.write(as_json)
 
-    def client(self):
-        return Client(**self.options)
+    def client(self, **overrides: Unpack[ClientOptions]) -> Client:
+        return self._new_client(**overrides)

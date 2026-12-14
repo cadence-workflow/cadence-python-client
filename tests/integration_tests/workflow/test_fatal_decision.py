@@ -1,10 +1,12 @@
 import asyncio
+import contextlib
 from datetime import timedelta
 
 import pytest
 
 from cadence import Registry, workflow
 from cadence.client import Client
+from cadence.error import WorkflowExecutionAlreadyCompletedError
 from cadence.api.v1.common_pb2 import WorkflowExecution
 from cadence.api.v1.history_pb2 import HistoryEvent
 from cadence.api.v1.service_workflow_pb2 import (
@@ -93,10 +95,13 @@ async def test_fatal_decision_error_fails_decision_task(
             for event in events
         )
 
-        await worker.client.workflow_stub.TerminateWorkflowExecution(
-            TerminateWorkflowExecutionRequest(
-                domain=DOMAIN_NAME,
-                workflow_execution=execution,
-                reason="test complete",
+        # The real server retries the decision task forever, while TestServer
+        # fails the workflow, so it may already be closed.
+        with contextlib.suppress(WorkflowExecutionAlreadyCompletedError):
+            await worker.client.workflow_stub.TerminateWorkflowExecution(
+                TerminateWorkflowExecutionRequest(
+                    domain=DOMAIN_NAME,
+                    workflow_execution=execution,
+                    reason="test complete",
+                )
             )
-        )

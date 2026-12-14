@@ -16,7 +16,15 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryResponse,
 )
 from cadence.metrics import PrometheusConfig, PrometheusMetrics
-from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
+from tests.integration_tests.helper import (
+    CadenceHelper,
+    DOMAIN_NAME,
+    requires_cadence_server,
+)
+
+pytestmark = requires_cadence_server(
+    "scrapes metrics with the docker-compose Prometheus"
+)
 
 
 PROMETHEUS_SCRAPE_PORT = 9108

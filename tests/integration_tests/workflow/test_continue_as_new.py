@@ -6,7 +6,11 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryRequest,
     GetWorkflowExecutionHistoryResponse,
 )
-from tests.integration_tests.helper import CadenceHelper
+from tests.integration_tests.helper import CadenceHelper, requires_cadence_server
+
+pytestmark = requires_cadence_server(
+    "TestServer doesn't support child workflows or continue-as-new yet"
+)
 
 
 registry = Registry()

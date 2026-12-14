@@ -9,13 +9,7 @@ from cadence.api.v1.service_workflow_pb2 import (
     GetWorkflowExecutionHistoryRequest,
     GetWorkflowExecutionHistoryResponse,
 )
-from tests.integration_tests.helper import (
-    CadenceHelper,
-    DOMAIN_NAME,
-    requires_cadence_server,
-)
-
-pytestmark = requires_cadence_server("TestServer doesn't support activities yet")
+from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
 
 _TIMEOUT = timedelta(seconds=10)
 _FAN_OUT = 13

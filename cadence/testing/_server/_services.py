@@ -26,7 +26,11 @@ from cadence.api.v1.history_pb2 import (
 )
 from cadence.testing._server import _errors
 from cadence.testing._server._backend import Backend
-from cadence.testing._server._execution import Execution, signal_attrs
+from cadence.testing._server._execution import (
+    Execution,
+    PendingActivity,
+    signal_attrs,
+)
 from cadence.testing._server._util import copy_set_fields, decode_token, optional
 
 _DEFAULT_LONG_POLL_SECONDS = 60.0
@@ -218,6 +222,20 @@ class WorkerService(service_worker_pb2_grpc.WorkerAPIServicer):
             token.get("run_id", ""),
         )
 
+    def _activity(self, task_token: bytes) -> tuple[Execution, PendingActivity]:
+        token = _token(task_token, "activity")
+        ex = self._token_run(token)
+        activity = ex.find_started_activity(
+            token.get("scheduled_event_id", -1), token.get("attempt", -1)
+        )
+        return ex, activity
+
+    def _activity_by_id(
+        self, domain: str, execution: WorkflowExecution, activity_id: str
+    ) -> tuple[Execution, PendingActivity]:
+        ex = _get_run(self._backend, domain, execution)
+        return ex, ex.find_started_activity_by_id(activity_id)
+
     async def PollForDecisionTask(
         self, request: worker_api.PollForDecisionTaskRequest, context: Any
     ) -> worker_api.PollForDecisionTaskResponse:
@@ -255,6 +273,94 @@ class WorkerService(service_worker_pb2_grpc.WorkerAPIServicer):
         self, request: worker_api.ResetStickyTaskListRequest, context: Any
     ) -> worker_api.ResetStickyTaskListResponse:
         return worker_api.ResetStickyTaskListResponse()
+
+    async def PollForActivityTask(
+        self, request: worker_api.PollForActivityTaskRequest, context: Any
+    ) -> worker_api.PollForActivityTaskResponse:
+        return await self._backend.poll_activity(
+            request.domain,
+            request.task_list.name,
+            request.identity,
+            _long_poll_timeout(context),
+        )
+
+    async def RespondActivityTaskCompleted(
+        self, request: worker_api.RespondActivityTaskCompletedRequest, context: Any
+    ) -> worker_api.RespondActivityTaskCompletedResponse:
+        ex, activity = self._activity(request.task_token)
+        ex.complete_activity(activity, optional(request, "result"), request.identity)
+        return worker_api.RespondActivityTaskCompletedResponse()
+
+    async def RespondActivityTaskCompletedByID(
+        self, request: worker_api.RespondActivityTaskCompletedByIDRequest, context: Any
+    ) -> worker_api.RespondActivityTaskCompletedByIDResponse:
+        ex, activity = self._activity_by_id(
+            request.domain, request.workflow_execution, request.activity_id
+        )
+        ex.complete_activity(activity, optional(request, "result"), request.identity)
+        return worker_api.RespondActivityTaskCompletedByIDResponse()
+
+    async def RespondActivityTaskFailed(
+        self, request: worker_api.RespondActivityTaskFailedRequest, context: Any
+    ) -> worker_api.RespondActivityTaskFailedResponse:
+        ex, activity = self._activity(request.task_token)
+        ex.fail_activity(
+            activity,
+            request.failure,
+            optional(request, "heartbeat_details"),
+            request.identity,
+        )
+        return worker_api.RespondActivityTaskFailedResponse()
+
+    async def RespondActivityTaskFailedByID(
+        self, request: worker_api.RespondActivityTaskFailedByIDRequest, context: Any
+    ) -> worker_api.RespondActivityTaskFailedByIDResponse:
+        ex, activity = self._activity_by_id(
+            request.domain, request.workflow_execution, request.activity_id
+        )
+        ex.fail_activity(
+            activity,
+            request.failure,
+            optional(request, "heartbeat_details"),
+            request.identity,
+        )
+        return worker_api.RespondActivityTaskFailedByIDResponse()
+
+    async def RespondActivityTaskCanceled(
+        self, request: worker_api.RespondActivityTaskCanceledRequest, context: Any
+    ) -> worker_api.RespondActivityTaskCanceledResponse:
+        ex, activity = self._activity(request.task_token)
+        ex.cancel_activity(activity, optional(request, "details"), request.identity)
+        return worker_api.RespondActivityTaskCanceledResponse()
+
+    async def RespondActivityTaskCanceledByID(
+        self, request: worker_api.RespondActivityTaskCanceledByIDRequest, context: Any
+    ) -> worker_api.RespondActivityTaskCanceledByIDResponse:
+        ex, activity = self._activity_by_id(
+            request.domain, request.workflow_execution, request.activity_id
+        )
+        ex.cancel_activity(activity, optional(request, "details"), request.identity)
+        return worker_api.RespondActivityTaskCanceledByIDResponse()
+
+    async def RecordActivityTaskHeartbeat(
+        self, request: worker_api.RecordActivityTaskHeartbeatRequest, context: Any
+    ) -> worker_api.RecordActivityTaskHeartbeatResponse:
+        ex, activity = self._activity(request.task_token)
+        cancel_requested = ex.heartbeat_activity(activity, optional(request, "details"))
+        return worker_api.RecordActivityTaskHeartbeatResponse(
+            cancel_requested=cancel_requested
+        )
+
+    async def RecordActivityTaskHeartbeatByID(
+        self, request: worker_api.RecordActivityTaskHeartbeatByIDRequest, context: Any
+    ) -> worker_api.RecordActivityTaskHeartbeatByIDResponse:
+        ex, activity = self._activity_by_id(
+            request.domain, request.workflow_execution, request.activity_id
+        )
+        cancel_requested = ex.heartbeat_activity(activity, optional(request, "details"))
+        return worker_api.RecordActivityTaskHeartbeatByIDResponse(
+            cancel_requested=cancel_requested
+        )
 
 
 class DomainService(service_domain_pb2_grpc.DomainAPIServicer):

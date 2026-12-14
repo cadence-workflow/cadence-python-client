@@ -9,7 +9,9 @@ Time is virtual and works like the Java SDK test environments:
   ``wait_for_new_event`` and ``EVENT_FILTER_TYPE_CLOSE_EVENT``), which is how a
   test waits for a result.
   While unlocked, time jumps to the next timer or timeout whenever no decision
-  is pending.
+  or activity is pending.
+* A running activity moves time at wall-clock rate, so an activity that runs
+  longer than its ``start_to_close_timeout`` times out.
 
 Decision tasks are dispatched one at a time across all workflows, in the order
 they were scheduled. A failed or timed out decision task fails the workflow

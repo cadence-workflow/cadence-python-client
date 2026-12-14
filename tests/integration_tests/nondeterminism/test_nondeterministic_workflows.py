@@ -23,11 +23,7 @@ from cadence.api.v1.service_workflow_pb2 import (
 )
 from cadence.data_converter import DefaultDataConverter
 from cadence.workflow import WorkflowInfo
-from tests.integration_tests.helper import (
-    CadenceHelper,
-    DOMAIN_NAME,
-    requires_cadence_server,
-)
+from tests.integration_tests.helper import CadenceHelper, DOMAIN_NAME
 
 reg = Registry()
 
@@ -85,7 +81,6 @@ class HappyWorkflow:
         return "hello world"
 
 
-@requires_cadence_server("TestServer doesn't support activities yet")
 async def test_succeeds(helper: CadenceHelper):
     async with helper.worker(reg) as worker:
         execution = await worker.client.start_workflow(

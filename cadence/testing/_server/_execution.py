@@ -1,4 +1,4 @@
-"""A single workflow run: history, decisions, timers.
+"""A single workflow run: history, decisions, activities, timers.
 
 Every mutation happens synchronously on the event loop, so no locking is needed.
 Events that arrive while a decision task is in flight are buffered and appended
@@ -9,6 +9,7 @@ after the decision completes, as the Cadence history service does. That keeps a
 from __future__ import annotations
 
 import asyncio
+import enum
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -18,7 +19,10 @@ from google.protobuf.message import Message
 
 from cadence.api.v1 import decision_pb2, history_pb2, workflow_pb2
 from cadence.api.v1.common_pb2 import Failure, Payload, WorkflowExecution
-from cadence.api.v1.service_worker_pb2 import PollForDecisionTaskResponse
+from cadence.api.v1.service_worker_pb2 import (
+    PollForActivityTaskResponse,
+    PollForDecisionTaskResponse,
+)
 from cadence.api.v1.service_workflow_pb2 import DescribeWorkflowExecutionResponse
 from cadence.api.v1.tasklist_pb2 import TaskList
 from cadence.testing._server import _errors
@@ -27,6 +31,8 @@ from cadence.testing._server._util import (
     copy_set_fields,
     duration,
     encode_token,
+    next_retry_backoff,
+    optional,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +41,7 @@ if TYPE_CHECKING:
 # Prefix of the failure reason when the server fails a workflow because its
 # decision task failed or timed out.
 DECISION_TASK_FAILURE_REASON = "cadenceInternal:DecisionTaskFailed"
+_TIMEOUT_REASON_PREFIX = "cadenceInternal:Timeout "
 
 # The close status each workflow close event stands for.
 _CLOSE_STATUS = {
@@ -45,6 +52,46 @@ _CLOSE_STATUS = {
     "workflow_execution_continued_as_new_event_attributes": workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_CONTINUED_AS_NEW,
     "workflow_execution_timed_out_event_attributes": workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_TIMED_OUT,
 }
+
+
+class ActivityState(enum.Enum):
+    SCHEDULED = 0
+    STARTED = 1
+    BACKOFF = 2
+    CLOSED = 3
+
+
+@dataclass
+class PendingActivity:
+    """An activity from scheduling until it completes, fails, times out or is canceled.
+
+    ``scheduled`` is its ActivityTaskScheduled event, with defaulted timeouts,
+    task list and retry expiration. ``info`` holds the per-attempt state that
+    DescribeWorkflowExecution reports.
+    """
+
+    scheduled: history_pb2.HistoryEvent
+    info: workflow_pb2.PendingActivityInfo
+    state: ActivityState = ActivityState.SCHEDULED
+    cancel_requested_event_id: int = 0
+    schedule_to_close_timer: VirtualTimer | None = None
+    # Schedule-to-start, start-to-close or retry backoff, whichever phase the
+    # attempt is in.
+    attempt_timer: VirtualTimer | None = None
+    heartbeat_timer: VirtualTimer | None = None
+
+    @property
+    def attrs(self) -> history_pb2.ActivityTaskScheduledEventAttributes:
+        return self.scheduled.activity_task_scheduled_event_attributes
+
+    def cancel_timers(self) -> None:
+        for timer in (
+            self.schedule_to_close_timer,
+            self.attempt_timer,
+            self.heartbeat_timer,
+        ):
+            if timer is not None:
+                timer.cancel()
 
 
 @dataclass
@@ -95,6 +142,7 @@ class Execution:
         self._decision_timeout: asyncio.TimerHandle | None = None
         self._buffered: list[Callable[[], None]] = []
 
+        self.activities: dict[int, PendingActivity] = {}
         self.user_timers: dict[str, UserTimer] = {}
         self.cancel_requested = False
         self._cancel_request_id = ""
@@ -472,6 +520,7 @@ class Execution:
         self, decisions: list[decision_pb2.Decision]
     ) -> tuple[workflow_pb2.DecisionTaskFailedCause, str] | None:
         timer_ids = set(self.user_timers)
+        activity_ids = {a.attrs.activity_id for a in self.activities.values()}
         for d in decisions:
             kind = d.WhichOneof("attributes")
             if kind == "start_timer_decision_attributes":
@@ -484,6 +533,20 @@ class Execution:
                 timer_ids.add(timer_id)
             elif kind == "cancel_timer_decision_attributes":
                 timer_ids.discard(d.cancel_timer_decision_attributes.timer_id)
+            elif kind == "schedule_activity_task_decision_attributes":
+                attrs = d.schedule_activity_task_decision_attributes
+                if not attrs.activity_id or attrs.activity_id in activity_ids:
+                    return (
+                        workflow_pb2.DECISION_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID,
+                        f"duplicate or empty activity id: {attrs.activity_id!r}",
+                    )
+                if _activity_timeouts(attrs) is None:
+                    return (
+                        workflow_pb2.DECISION_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+                        "activity requires schedule_to_close_timeout, or both "
+                        "schedule_to_start_timeout and start_to_close_timeout",
+                    )
+                activity_ids.add(attrs.activity_id)
             elif kind is None:
                 return (
                     workflow_pb2.DECISION_TASK_FAILED_CAUSE_UNHANDLED_DECISION,
@@ -505,6 +568,362 @@ class Execution:
         attrs = getattr(d, kind)
         handler = getattr(self, "_decide_" + kind.removesuffix("_decision_attributes"))
         handler(attrs, completed_id, identity)
+
+    # --- Activities ----------------------------------------------------
+
+    def _decide_schedule_activity_task(
+        self,
+        attrs: decision_pb2.ScheduleActivityTaskDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        timeouts = _activity_timeouts(attrs)
+        assert timeouts is not None  # checked in _validate_decisions
+        schedule_to_close, schedule_to_start, start_to_close = timeouts
+        heartbeat = duration(attrs.heartbeat_timeout)
+        event_attrs = history_pb2.ActivityTaskScheduledEventAttributes(
+            activity_id=attrs.activity_id,
+            activity_type=attrs.activity_type,
+            domain=attrs.domain,
+            task_list=attrs.task_list,
+            input=attrs.input,
+            decision_task_completed_event_id=completed_id,
+            header=attrs.header,
+        )
+        if not event_attrs.task_list.name:
+            event_attrs.task_list.name = self.task_list
+        event_attrs.schedule_to_close_timeout.FromTimedelta(schedule_to_close)
+        event_attrs.schedule_to_start_timeout.FromTimedelta(schedule_to_start)
+        event_attrs.start_to_close_timeout.FromTimedelta(start_to_close)
+        event_attrs.heartbeat_timeout.FromTimedelta(heartbeat)
+        info = workflow_pb2.PendingActivityInfo(
+            activity_id=attrs.activity_id, activity_type=attrs.activity_type
+        )
+        now = self.backend.now()
+        if attrs.HasField("retry_policy"):
+            policy = event_attrs.retry_policy
+            policy.CopyFrom(attrs.retry_policy)
+            if duration(policy.expiration_interval) <= timedelta(0):
+                policy.expiration_interval.FromTimedelta(schedule_to_close)
+            info.maximum_attempts = policy.maximum_attempts
+            info.expiration_time.FromDatetime(
+                now + duration(policy.expiration_interval)
+            )
+        scheduled = self._add_event(
+            "activity_task_scheduled_event_attributes", event_attrs
+        )
+        info.schedule_id = scheduled.event_id
+        activity = PendingActivity(scheduled, info)
+        self.activities[scheduled.event_id] = activity
+        activity.schedule_to_close_timer = self.backend.clock.call_at(
+            now + schedule_to_close,
+            lambda: self._activity_timed_out(
+                activity, workflow_pb2.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
+            ),
+        )
+        self._schedule_activity_attempt(activity)
+
+    def _schedule_activity_attempt(self, activity: PendingActivity) -> None:
+        now = self.backend.now()
+        self._set_activity_state(activity, ActivityState.SCHEDULED)
+        activity.info.scheduled_time.FromDatetime(now)
+        activity.attempt_timer = self._replace_timer(
+            activity.attempt_timer,
+            now + duration(activity.attrs.schedule_to_start_timeout),
+            lambda: self._activity_timed_out(
+                activity, workflow_pb2.TIMEOUT_TYPE_SCHEDULE_TO_START
+            ),
+        )
+
+    def start_activity(
+        self, activity: PendingActivity, identity: str
+    ) -> PollForActivityTaskResponse:
+        now = self.backend.now()
+        self._set_activity_state(activity, ActivityState.STARTED)
+        activity.info.last_started_time.FromDatetime(now)
+        activity.info.last_worker_identity = identity
+        attempt = activity.info.attempt
+        activity.attempt_timer = self._replace_timer(
+            activity.attempt_timer,
+            now + duration(activity.attrs.start_to_close_timeout),
+            lambda: self._activity_timed_out(
+                activity, workflow_pb2.TIMEOUT_TYPE_START_TO_CLOSE
+            ),
+        )
+        self._reset_heartbeat_timer(activity)
+        attrs, info = activity.attrs, activity.info
+        response = PollForActivityTaskResponse(
+            task_token=self.task_token(
+                "activity",
+                scheduled_event_id=activity.scheduled.event_id,
+                attempt=attempt,
+            ),
+            workflow_execution=self.execution(),
+            activity_id=attrs.activity_id,
+            activity_type=attrs.activity_type,
+            input=attrs.input,
+            attempt=attempt,
+            workflow_type=self.info.type,
+            workflow_domain=self.domain,
+            header=attrs.header,
+            scheduled_time=activity.scheduled.event_time,
+            scheduled_time_of_this_attempt=info.scheduled_time,
+            started_time=info.last_started_time,
+            schedule_to_close_timeout=attrs.schedule_to_close_timeout,
+            start_to_close_timeout=attrs.start_to_close_timeout,
+            heartbeat_timeout=attrs.heartbeat_timeout,
+        )
+        copy_set_fields(response, info, "heartbeat_details")
+        return response
+
+    def _reset_heartbeat_timer(self, activity: PendingActivity) -> None:
+        heartbeat = duration(activity.attrs.heartbeat_timeout)
+        start_to_close = duration(activity.attrs.start_to_close_timeout)
+        if not (timedelta(0) < heartbeat < start_to_close):
+            return
+        activity.heartbeat_timer = self._replace_timer(
+            activity.heartbeat_timer,
+            self.backend.now() + heartbeat,
+            lambda: self._activity_timed_out(
+                activity, workflow_pb2.TIMEOUT_TYPE_HEARTBEAT
+            ),
+        )
+
+    def find_started_activity(
+        self, scheduled_event_id: int, attempt: int
+    ) -> PendingActivity:
+        activity = self.activities.get(scheduled_event_id)
+        if (
+            activity is None
+            or activity.info.attempt != attempt
+            or activity.state is not ActivityState.STARTED
+        ):
+            raise _errors.entity_not_exists("activity task not found")
+        return activity
+
+    def find_started_activity_by_id(self, activity_id: str) -> PendingActivity:
+        activity = self._activity_by_id(activity_id)
+        if activity is None or activity.state is not ActivityState.STARTED:
+            raise _errors.entity_not_exists("activity task not found")
+        return activity
+
+    def _activity_by_id(self, activity_id: str) -> PendingActivity | None:
+        return next(
+            (a for a in self.activities.values() if a.attrs.activity_id == activity_id),
+            None,
+        )
+
+    def heartbeat_activity(
+        self, activity: PendingActivity, details: Payload | None
+    ) -> bool:
+        self._set_heartbeat_details(activity, details)
+        activity.info.last_heartbeat_time.FromDatetime(self.backend.now())
+        self._reset_heartbeat_timer(activity)
+        return activity.cancel_requested_event_id != 0
+
+    @staticmethod
+    def _set_heartbeat_details(
+        activity: PendingActivity, details: Payload | None
+    ) -> None:
+        if details is None:
+            activity.info.ClearField("heartbeat_details")
+        else:
+            activity.info.heartbeat_details.CopyFrom(details)
+
+    def _set_activity_state(
+        self, activity: PendingActivity, state: ActivityState
+    ) -> None:
+        """Every activity state change goes through here, so the backend always
+        knows which activities are queued or running."""
+        was_running = activity.state is ActivityState.STARTED
+        activity.state = state
+        if state is ActivityState.SCHEDULED:
+            self.backend.on_activity_scheduled(self, activity)
+        elif state is ActivityState.STARTED:
+            self.backend.on_activity_started()
+        elif was_running:
+            self.backend.on_activity_stopped()
+
+    def scheduled_activity(self, scheduled_event_id: int) -> PendingActivity | None:
+        """The activity scheduled as ``scheduled_event_id``, if it waits to start."""
+        activity = self.activities.get(scheduled_event_id)
+        if activity is None or activity.state is not ActivityState.SCHEDULED:
+            return None
+        return activity
+
+    def _remove_activity(self, activity: PendingActivity) -> None:
+        activity.cancel_timers()
+        self._set_activity_state(activity, ActivityState.CLOSED)
+        self.activities.pop(activity.scheduled.event_id, None)
+
+    def _add_activity_started_event(self, activity: PendingActivity) -> int:
+        """Cadence writes ActivityTaskStarted when the activity closes."""
+        attrs = history_pb2.ActivityTaskStartedEventAttributes(
+            scheduled_event_id=activity.scheduled.event_id,
+            identity=activity.info.last_worker_identity,
+            attempt=activity.info.attempt,
+        )
+        copy_set_fields(attrs, activity.info, "last_failure")
+        return self._add_event("activity_task_started_event_attributes", attrs).event_id
+
+    def _close_activity(
+        self,
+        activity: PendingActivity,
+        attr: str,
+        build: Callable[[int], Message],
+    ) -> None:
+        """Remove the activity and record its close event.
+
+        ``build`` gets the ActivityTaskStarted event id, or 0 if it never started.
+        """
+        was_started = activity.state is ActivityState.STARTED
+        self._remove_activity(activity)
+
+        def step() -> None:
+            started_id = (
+                self._add_activity_started_event(activity) if was_started else 0
+            )
+            self._add_event(attr, build(started_id))
+            self.schedule_decision()
+
+        self._maybe_buffer(step)
+
+    def complete_activity(
+        self, activity: PendingActivity, result: Payload | None, identity: str
+    ) -> None:
+        def build(started_id: int) -> Message:
+            attrs = history_pb2.ActivityTaskCompletedEventAttributes(
+                scheduled_event_id=activity.scheduled.event_id,
+                started_event_id=started_id,
+                identity=identity,
+            )
+            if result is not None:
+                attrs.result.CopyFrom(result)
+            return attrs
+
+        self._close_activity(
+            activity, "activity_task_completed_event_attributes", build
+        )
+
+    def fail_activity(
+        self,
+        activity: PendingActivity,
+        failure: Failure,
+        heartbeat_details: Payload | None,
+        identity: str,
+    ) -> None:
+        if heartbeat_details is not None:
+            self._set_heartbeat_details(activity, heartbeat_details)
+        if self._retry_activity(activity, failure):
+            return
+        self._close_activity(
+            activity,
+            "activity_task_failed_event_attributes",
+            lambda started_id: history_pb2.ActivityTaskFailedEventAttributes(
+                failure=failure,
+                scheduled_event_id=activity.scheduled.event_id,
+                started_event_id=started_id,
+                identity=identity,
+            ),
+        )
+
+    def cancel_activity(
+        self, activity: PendingActivity, details: Payload | None, identity: str
+    ) -> None:
+        def build(started_id: int) -> Message:
+            attrs = history_pb2.ActivityTaskCanceledEventAttributes(
+                latest_cancel_requested_event_id=activity.cancel_requested_event_id,
+                scheduled_event_id=activity.scheduled.event_id,
+                started_event_id=started_id,
+                identity=identity,
+            )
+            if details is not None:
+                attrs.details.CopyFrom(details)
+            return attrs
+
+        self._close_activity(activity, "activity_task_canceled_event_attributes", build)
+
+    def _retry_activity(self, activity: PendingActivity, failure: Failure) -> bool:
+        if activity.cancel_requested_event_id != 0:
+            return False
+        backoff = next_retry_backoff(
+            optional(activity.attrs, "retry_policy"),
+            activity.info.attempt,
+            failure.reason,
+            self.backend.now(),
+            optional(activity.info, "expiration_time"),
+        )
+        if backoff is None:
+            return False
+        if activity.heartbeat_timer is not None:
+            activity.heartbeat_timer.cancel()
+        self._set_activity_state(activity, ActivityState.BACKOFF)
+        activity.info.last_failure.CopyFrom(failure)
+        activity.info.attempt += 1
+        activity.attempt_timer = self._replace_timer(
+            activity.attempt_timer,
+            self.backend.now() + backoff,
+            lambda: self._schedule_activity_attempt(activity),
+        )
+        return True
+
+    def _activity_timed_out(
+        self,
+        activity: PendingActivity,
+        timeout_type: workflow_pb2.TimeoutType,
+    ) -> None:
+        if timeout_type in (
+            workflow_pb2.TIMEOUT_TYPE_START_TO_CLOSE,
+            workflow_pb2.TIMEOUT_TYPE_HEARTBEAT,
+        ):
+            reason = _TIMEOUT_REASON_PREFIX + workflow_pb2.TimeoutType.Name(
+                timeout_type
+            )
+            if self._retry_activity(activity, Failure(reason=reason)):
+                return
+
+        def build(started_id: int) -> Message:
+            attrs = history_pb2.ActivityTaskTimedOutEventAttributes(
+                scheduled_event_id=activity.scheduled.event_id,
+                started_event_id=started_id,
+                timeout_type=timeout_type,
+            )
+            if activity.info.HasField("heartbeat_details"):
+                attrs.details.CopyFrom(activity.info.heartbeat_details)
+            copy_set_fields(attrs, activity.info, "last_failure")
+            return attrs
+
+        self._close_activity(
+            activity, "activity_task_timed_out_event_attributes", build
+        )
+
+    def _decide_request_cancel_activity_task(
+        self,
+        attrs: decision_pb2.RequestCancelActivityTaskDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        activity = self._activity_by_id(attrs.activity_id)
+        if activity is None:
+            self._add_event(
+                "request_cancel_activity_task_failed_event_attributes",
+                history_pb2.RequestCancelActivityTaskFailedEventAttributes(
+                    activity_id=attrs.activity_id,
+                    cause="ACTIVITY_ID_UNKNOWN",
+                    decision_task_completed_event_id=completed_id,
+                ),
+            )
+            return
+        requested = self._add_event(
+            "activity_task_cancel_requested_event_attributes",
+            history_pb2.ActivityTaskCancelRequestedEventAttributes(
+                activity_id=attrs.activity_id,
+                decision_task_completed_event_id=completed_id,
+            ),
+        )
+        activity.cancel_requested_event_id = requested.event_id
+        if activity.state is not ActivityState.STARTED:
+            self.cancel_activity(activity, None, identity)
 
     # --- Timers --------------------------------------------------------
 
@@ -718,12 +1137,17 @@ class Execution:
         for run_timer in (self._execution_timer, self._start_timer):
             if run_timer is not None:
                 run_timer.cancel()
+        for activity in self.activities.values():
+            activity.cancel_timers()
+            self._set_activity_state(activity, ActivityState.CLOSED)
+        self.activities.clear()
         for user_timer in self.user_timers.values():
             user_timer.timer.cancel()
         self.user_timers.clear()
         self._buffered.clear()
         # Callers end a decision that isn't in flight before closing the run.
         assert self.decision is None or self.decision_started
+        self.backend.on_run_closed()
 
     # ------------------------------------------------------------------
     # Describe
@@ -739,6 +1163,16 @@ class Execution:
             workflow_execution_info=self.info,
         )
         response.workflow_execution_info.history_length = len(self.history)
+        for activity in self.activities.values():
+            pending = response.pending_activities.add()
+            pending.CopyFrom(activity.info)
+            pending.state = (
+                workflow_pb2.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+                if activity.cancel_requested_event_id != 0
+                else workflow_pb2.PENDING_ACTIVITY_STATE_STARTED
+                if activity.state is ActivityState.STARTED
+                else workflow_pb2.PENDING_ACTIVITY_STATE_SCHEDULED
+            )
         if self.decision is not None:
             response.pending_decision.CopyFrom(self.decision)
         return response
@@ -753,3 +1187,23 @@ def signal_attrs(
     if payload is not None:
         attrs.input.CopyFrom(payload)
     return attrs
+
+
+def _activity_timeouts(
+    attrs: decision_pb2.ScheduleActivityTaskDecisionAttributes,
+) -> tuple[timedelta, timedelta, timedelta] | None:
+    """Fill in missing activity timeouts the way the Cadence frontend does."""
+    schedule_to_close = duration(attrs.schedule_to_close_timeout)
+    schedule_to_start = duration(attrs.schedule_to_start_timeout)
+    start_to_close = duration(attrs.start_to_close_timeout)
+    zero = timedelta(0)
+    if schedule_to_close > zero:
+        if schedule_to_start <= zero:
+            schedule_to_start = schedule_to_close
+        if start_to_close <= zero:
+            start_to_close = schedule_to_close
+    elif schedule_to_start > zero and start_to_close > zero:
+        schedule_to_close = schedule_to_start + start_to_close
+    else:
+        return None
+    return schedule_to_close, schedule_to_start, start_to_close

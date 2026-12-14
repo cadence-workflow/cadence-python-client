@@ -6,18 +6,18 @@ Time model (see ``cadence.testing.TestServer`` for the user-facing summary):
   wall-clock rate. It unlocks while a client waits for a workflow to close
   (a close-event history long poll).
 * While unlocked, time jumps to the next timer whenever the server is idle: no
-  decision outstanding and no activity scheduled or running. Work on a
+  decision or query outstanding and no activity scheduled or running. Work on a
   task list nobody polls doesn't count, so it can't freeze time forever.
 * While unlocked, virtual time advances at wall-clock rate only when an activity
   is running. It is frozen while decisions run, which keeps event timestamps
   reproducible.
 
-Decision tasks are dispatched one at a time across the whole server,
+Decision and query tasks are dispatched one at a time across the whole server,
 in the order they were scheduled. Activity tasks are dispatched in parallel.
 
-Each task list queues its scheduled tasks as (run, scheduled event id), in
-arrival order. An entry is checked when it reaches the head, so tasks that
-stopped waiting are dropped there.
+Each task list queues its scheduled tasks as (run, scheduled event id), and a
+decision list also queues queries, in arrival order. An entry is checked when it
+reaches the head, so tasks that stopped waiting are dropped there.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from datetime import datetime, timedelta
 from typing import TypeVar
 
 from cadence.api.v1 import domain_pb2, workflow_pb2
+from cadence.api.v1.query_pb2 import WorkflowQuery, WorkflowQueryResult
 from cadence.api.v1.tasklist_pb2 import (
     TASK_LIST_TYPE_ACTIVITY,
     TASK_LIST_TYPE_DECISION,
@@ -53,8 +54,10 @@ from cadence.testing._server._execution import (
     PendingActivity,
     PendingChild,
 )
-from cadence.testing._server._task_list import TaskList
+from cadence.testing._server._task_list import PendingQuery, TaskList
+from cadence.testing._server._util import encode_token
 
+_QUERY_TASK_TIMEOUT_SECONDS = 10.0
 # How long (wall clock) queued work keeps the server busy after its task list
 # last saw a poller, so time doesn't skip past work a worker is about to pick
 # up. A new task list counts as having just seen one.
@@ -71,7 +74,7 @@ class Backend:
         # polling for a workflow result
         self._unlockers = 0
         self.clock = Clock(start_time, on_new_timer=self._wake)
-        # Task, run, domain and request ids all come from one counter.
+        # Task, query, run, domain and request ids all come from one counter.
         self._ids = itertools.count(1)
 
         self._domains: dict[str, domain_pb2.Domain] = {}
@@ -80,8 +83,8 @@ class Backend:
 
         # Keyed by (domain, task list name, type).
         self._task_lists: dict[tuple[str, str, TaskListType], TaskList] = {}
-        # The one decision task handed out server-wide.
-        self._decision_in_flight: Execution | None = None
+        # The one decision or query task handed out server-wide.
+        self._decision_in_flight: Execution | PendingQuery | None = None
         # We never skip time while activities are running.
         self._running_activities = 0
 
@@ -328,9 +331,14 @@ class Backend:
         tl = self._get_task_list(domain, task_list, TASK_LIST_TYPE_DECISION)
 
         def take() -> PollForDecisionTaskResponse | None:
-            # Only one decision task is out server-wide.
+            # Only one decision or query task is out server-wide.
             if self._decision_in_flight is not None or (task := tl.pop()) is None:
                 return None
+            if isinstance(task, PendingQuery):
+                task.started.set()
+                self._decision_in_flight = task
+                token = encode_token(kind="query", query_id=task.id)
+                return task.execution.query_task(token, task.query)
             ex = task[0]
             self._decision_in_flight = ex
             return ex.start_decision(identity, request_id=self.new_run_id())
@@ -346,12 +354,54 @@ class Backend:
         def take() -> PollForActivityTaskResponse | None:
             if (task := tl.pop()) is None:
                 return None
+            # Only decision TaskLists hold queries.
+            assert not isinstance(task, PendingQuery)
             ex, scheduled_event_id = task
             activity = ex.scheduled_activity(scheduled_event_id)
             assert activity is not None
             return ex.start_activity(activity, identity)
 
         return await self._long_poll(tl, timeout, take) or PollForActivityTaskResponse()
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    async def query(self, ex: Execution, query: WorkflowQuery) -> WorkflowQueryResult:
+        while not ex.has_completed_decision and not ex.closed:
+            await ex.wait_for_history_change()
+        if not ex.has_completed_decision:
+            raise _errors.query_failed(
+                "workflow closed before its first decision task completed"
+            )
+        loop = asyncio.get_running_loop()
+        pending = PendingQuery(next(self._ids), ex, query, loop.create_future())
+        tl = self._get_task_list(ex.domain, ex.task_list, TASK_LIST_TYPE_DECISION)
+        tl.add_task(pending)
+        self._wake()
+        try:
+            await pending.started.wait()
+            async with asyncio.timeout(_QUERY_TASK_TIMEOUT_SECONDS):
+                return await pending.future
+        except TimeoutError:
+            raise _errors.query_failed(
+                "query task timed out waiting for a worker"
+            ) from None
+        finally:
+            # Makes an unstarted query stale, so its task list drops it.
+            pending.future.cancel()
+            # Frees the dispatch slot however a started query ends.
+            if self._decision_in_flight is pending:
+                self._decision_in_flight = None
+                self._wake()
+
+    def complete_query(self, query_id: int, result: WorkflowQueryResult) -> None:
+        # A started query holds the dispatch slot until it ends.
+        pending = self._decision_in_flight
+        if not isinstance(pending, PendingQuery) or pending.id != query_id:
+            raise _errors.entity_not_exists("query task not found")
+        if not pending.future.done():
+            pending.future.set_result(result)
 
     # ------------------------------------------------------------------
     # Time skipping

@@ -3,7 +3,7 @@
 Time is virtual and works like the Java SDK test environments:
 
 * Time skipping is locked by default. Virtual time then advances at wall-clock
-  rate, so a test can signal a workflow before its timers fire.
+  rate, so a test can signal or query a workflow before its timers fire.
 * It unlocks while any client waits for a workflow to close with a close-event
   history long poll (``GetWorkflowExecutionHistory`` with
   ``wait_for_new_event`` and ``EVENT_FILTER_TYPE_CLOSE_EVENT``), which is how a

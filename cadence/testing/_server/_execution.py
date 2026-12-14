@@ -19,6 +19,7 @@ from google.protobuf.message import Message
 
 from cadence.api.v1 import decision_pb2, history_pb2, workflow_pb2
 from cadence.api.v1.common_pb2 import Failure, Payload, WorkflowExecution, WorkflowType
+from cadence.api.v1.query_pb2 import WorkflowQuery
 from cadence.api.v1.service_worker_pb2 import (
     PollForActivityTaskResponse,
     PollForDecisionTaskResponse,
@@ -208,6 +209,10 @@ class Execution:
         return duration(self.attrs.task_start_to_close_timeout)
 
     @property
+    def has_completed_decision(self) -> bool:
+        return self.last_completed_started_event_id != 0
+
+    @property
     def decision_started(self) -> bool:
         return (
             self.decision is not None
@@ -370,6 +375,14 @@ class Execution:
         response.started_event_id = started.event_id
         response.scheduled_time.CopyFrom(decision.scheduled_time)
         response.started_time.CopyFrom(decision.started_time)
+        return response
+
+    def query_task(
+        self, token: bytes, query: WorkflowQuery
+    ) -> PollForDecisionTaskResponse:
+        response = self._decision_task_response(token)
+        response.query.CopyFrom(query)
+        response.started_time.FromDatetime(self.backend.now())
         return response
 
     def _decision_task_response(self, token: bytes) -> PollForDecisionTaskResponse:

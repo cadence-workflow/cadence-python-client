@@ -7,7 +7,7 @@ Time is virtual and works like the Java SDK test environments:
 * It unlocks while any client waits for a workflow to close with a close-event
   history long poll (``GetWorkflowExecutionHistory`` with
   ``wait_for_new_event`` and ``EVENT_FILTER_TYPE_CLOSE_EVENT``), which is how a
-  test waits for a result.
+  test waits for a result, and while a test is in :meth:`TestServer.sleep`.
   While unlocked, time jumps to the next timer or timeout whenever no decision
   or activity is pending.
 * A running activity moves time at wall-clock rate, so an activity that runs
@@ -20,8 +20,8 @@ instead of being retried, so unreliable workflow code fails the test.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime, timezone
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Any, Unpack
 
 from cadence.api.v1 import (
@@ -137,6 +137,42 @@ class TestServer:
         await worker.run()
         self._workers.append(worker)
         return worker
+
+    def now(self) -> datetime:
+        """The current virtual time."""
+        return self._backend.now()
+
+    async def sleep(self, duration: timedelta) -> None:
+        """Advance virtual time by ``duration``.
+
+        Time skipping is unlocked meanwhile, so workflows react to every timer
+        on the way, and a running activity still moves time at wall-clock rate.
+        """
+        if duration < timedelta(0):
+            raise ValueError(f"duration must not be negative: {duration}")
+        await self._backend.sleep(duration)
+
+    def call_at(
+        self, when: datetime, callback: Callable[[], Awaitable[None] | None]
+    ) -> None:
+        """Run ``callback`` once virtual time reaches ``when``.
+
+        Time skipping stops at ``when``. The callback runs on the server's
+        scheduler and its exceptions are logged. If it returns an awaitable,
+        time skipping waits for that to complete, so a workflow signalled from
+        it sees the signal before any later timer fires::
+
+            server.call_at(
+                server.now() + timedelta(minutes=30),
+                lambda: client.signal_workflow(workflow_id, run_id, "poke"),
+            )
+
+        The awaitable must not wait for virtual time to advance, such as a
+        workflow result or :meth:`sleep`: time can't skip until it completes.
+        """
+        if when.utcoffset() is None:
+            raise ValueError(f"when must be timezone-aware: {when}")
+        self._backend.call_at(when, callback)
 
     def new_client(self, **overrides: Unpack[ClientOptions]) -> Client:
         """A new client for this server. The caller closes it.

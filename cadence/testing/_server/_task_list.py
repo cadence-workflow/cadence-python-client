@@ -1,0 +1,62 @@
+"""Scheduled tasks on a task list, and who is long-polling it."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections import deque
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from cadence.testing._server._execution import Execution
+
+
+# A scheduled decision as (run, id of its scheduled event).
+Task = tuple["Execution", int]
+
+
+class TaskList:
+    def __init__(self) -> None:
+        # Tasks in the order they were added. Entries go stale when the task
+        # stops waiting, and pop() and empty() drop them.
+        self._tasks: deque[Task] = deque()
+        self._pollers = 0
+        # Task lists are created lazily on first use, which counts as seeing a
+        # poller: the worker may still be starting up.
+        self._last_poll_end = time.monotonic()
+
+    def add_task(self, task: Task) -> None:
+        self._tasks.append(task)
+
+    def pop(self) -> Task | None:
+        """Remove and return the first task still waiting, if any."""
+        self._drop_stale()
+        return self._tasks.popleft() if self._tasks else None
+
+    def empty(self) -> bool:
+        """Whether no task is still waiting."""
+        self._drop_stale()
+        return not self._tasks
+
+    def _drop_stale(self) -> None:
+        while self._tasks and not self._live(self._tasks[0]):
+            self._tasks.popleft()
+
+    def _live(self, task: Task) -> bool:
+        ex, scheduled_event_id = task
+        return ex.is_decision_scheduled(scheduled_event_id)
+
+    def last_poller_seen(self) -> float:
+        return time.monotonic() if self._pollers else self._last_poll_end
+
+    @contextlib.contextmanager
+    def polling(self) -> Iterator[None]:
+        """Count a poller for the duration of the block."""
+        self._pollers += 1
+        try:
+            yield
+        finally:
+            self._pollers -= 1
+            self._last_poll_end = time.monotonic()

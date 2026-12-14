@@ -1,12 +1,17 @@
 """Testing utilities for Cadence workflows.
 
-Provides an in-memory :class:`TestWorkflowEnvironment` that runs workflow code
-without a Cadence server, exposing a :class:`MockClient` that implements the
-public ``Client`` interface.
+* :class:`TestServer` is an in-process fake of the Cadence server with virtual
+  time. The real ``Client`` and ``Worker`` run against it.
+* :class:`TestWorkflowEnvironment` runs workflow code directly, without a
+  server, exposing a :class:`MockClient` that implements the public ``Client``
+  interface.
 """
 
 from cadence.testing._activity_environment import (
     TestActivityEnvironment,
+)
+from cadence.testing._test_server import (
+    TestServer,
 )
 from cadence.testing._workflow_environment import (
     TestWorkflowEnvironment,
@@ -14,5 +19,6 @@ from cadence.testing._workflow_environment import (
 
 __all__ = [
     "TestActivityEnvironment",
+    "TestServer",
     "TestWorkflowEnvironment",
 ]

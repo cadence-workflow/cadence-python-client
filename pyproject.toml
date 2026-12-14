@@ -71,6 +71,10 @@ google-adk = [
     "google-adk>=2.0.0,<3",
     "pydantic>=2",
 ]
+langgraph = [
+    "langgraph>=1.2,<2",
+    "pydantic>=2",
+]
 
 [project.urls]
 Homepage = "https://cadenceworkflow.io/"

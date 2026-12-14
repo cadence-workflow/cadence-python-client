@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from google.protobuf.message import Message
 
 from cadence.api.v1 import decision_pb2, history_pb2, workflow_pb2
-from cadence.api.v1.common_pb2 import Failure, Payload, WorkflowExecution
+from cadence.api.v1.common_pb2 import Failure, Payload, WorkflowExecution, WorkflowType
 from cadence.api.v1.service_worker_pb2 import (
     PollForActivityTaskResponse,
     PollForDecisionTaskResponse,
@@ -51,6 +51,15 @@ _CLOSE_STATUS = {
     "workflow_execution_terminated_event_attributes": workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_TERMINATED,
     "workflow_execution_continued_as_new_event_attributes": workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_CONTINUED_AS_NEW,
     "workflow_execution_timed_out_event_attributes": workflow_pb2.WORKFLOW_EXECUTION_CLOSE_STATUS_TIMED_OUT,
+}
+
+# The field a child's close event passes on to the parent's matching
+# ChildWorkflowExecution*EventAttributes. Terminated passes on nothing.
+_CHILD_CLOSE_FIELD = {
+    "workflow_execution_completed_event_attributes": "result",
+    "workflow_execution_failed_event_attributes": "failure",
+    "workflow_execution_canceled_event_attributes": "details",
+    "workflow_execution_timed_out_event_attributes": "timeout_type",
 }
 
 
@@ -92,6 +101,12 @@ class PendingActivity:
         ):
             if timer is not None:
                 timer.cancel()
+
+
+@dataclass
+class PendingChild:
+    info: workflow_pb2.PendingChildExecutionInfo
+    started_event_id: int
 
 
 @dataclass
@@ -144,6 +159,7 @@ class Execution:
 
         self.activities: dict[int, PendingActivity] = {}
         self.user_timers: dict[str, UserTimer] = {}
+        self.children: dict[int, PendingChild] = {}
         self.cancel_requested = False
         self._cancel_request_id = ""
         self.request_ids: set[str] = set()
@@ -1049,6 +1065,8 @@ class Execution:
         completed_id: int,
         identity: str,
     ) -> None:
+        if self._retry_workflow(attrs.failure, completed_id):
+            return
         self._close(
             "workflow_execution_failed_event_attributes",
             history_pb2.WorkflowExecutionFailedEventAttributes(
@@ -1069,6 +1087,367 @@ class Execution:
             ),
         )
 
+    def _decide_continue_as_new_workflow_execution(
+        self,
+        attrs: decision_pb2.ContinueAsNewWorkflowExecutionDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        new = self._next_run_attrs()
+        for name in ("input", "attempt", "expiration_time"):
+            new.ClearField(name)
+        new.identity = identity
+        new.cron_schedule = attrs.cron_schedule
+        new.initiator = (
+            attrs.initiator or workflow_pb2.CONTINUE_AS_NEW_INITIATOR_DECIDER
+        )
+        if attrs.workflow_type.name:
+            new.workflow_type.CopyFrom(attrs.workflow_type)
+        if attrs.task_list.name:
+            new.task_list.CopyFrom(attrs.task_list)
+        copy_set_fields(
+            new,
+            attrs,
+            "execution_start_to_close_timeout",
+            "task_start_to_close_timeout",
+            "input",
+            "retry_policy",
+            "memo",
+            "search_attributes",
+            "header",
+            "last_completion_result",
+        )
+        if attrs.HasField("failure"):
+            new.continued_failure.CopyFrom(attrs.failure)
+        if duration(attrs.backoff_start_interval) > timedelta(0):
+            new.first_decision_task_backoff.CopyFrom(attrs.backoff_start_interval)
+        self._continue_as_new(new, completed_id)
+
+    def _next_run_attrs(self) -> history_pb2.WorkflowExecutionStartedEventAttributes:
+        """Started attributes for the run that continues this one.
+
+        Keeps the type, task list, timeouts, input, retry policy, memo, header,
+        parent and attempt. Callers override what changes.
+        """
+        new = history_pb2.WorkflowExecutionStartedEventAttributes()
+        new.CopyFrom(self.attrs)
+        for name in (
+            "request_id",
+            "original_execution_run_id",
+            "continued_failure",
+            "last_completion_result",
+            "first_decision_task_backoff",
+            "initiator",
+        ):
+            new.ClearField(name)
+        new.search_attributes.CopyFrom(self.info.search_attributes)
+        new.continued_execution_run_id = self.run_id
+        return new
+
+    def _continue_as_new(
+        self,
+        new: history_pb2.WorkflowExecutionStartedEventAttributes,
+        completed_id: int,
+    ) -> None:
+        new_run_id = self.backend.new_run_id()
+        attrs = history_pb2.WorkflowExecutionContinuedAsNewEventAttributes(
+            new_execution_run_id=new_run_id,
+            workflow_type=new.workflow_type,
+            task_list=new.task_list,
+            decision_task_completed_event_id=completed_id,
+            initiator=new.initiator,
+            execution_start_to_close_timeout=new.execution_start_to_close_timeout,
+            task_start_to_close_timeout=new.task_start_to_close_timeout,
+            backoff_start_interval=new.first_decision_task_backoff,
+        )
+        copy_set_fields(
+            attrs,
+            new,
+            "input",
+            "last_completion_result",
+            "header",
+            "memo",
+            "search_attributes",
+        )
+        if new.HasField("continued_failure"):
+            attrs.failure.CopyFrom(new.continued_failure)
+        self._close(
+            "workflow_execution_continued_as_new_event_attributes",
+            attrs,
+            notify_parent=False,
+        )
+        self.backend.start_run(self.domain, self.workflow_id, new_run_id, new)
+
+    def _retry_workflow(self, failure: Failure, completed_id: int) -> bool:
+        backoff = next_retry_backoff(
+            optional(self.attrs, "retry_policy"),
+            self.attrs.attempt,
+            failure.reason,
+            self.backend.now(),
+            optional(self.attrs, "expiration_time"),
+        )
+        if backoff is None:
+            return False
+        new = self._next_run_attrs()
+        new.initiator = workflow_pb2.CONTINUE_AS_NEW_INITIATOR_RETRY_POLICY
+        new.continued_failure.CopyFrom(failure)
+        new.attempt += 1
+        new.first_decision_task_backoff.FromTimedelta(backoff)
+        self._continue_as_new(new, completed_id)
+        return True
+
+    # --- Children and external workflows -------------------------------
+
+    def _decide_start_child_workflow_execution(
+        self,
+        attrs: decision_pb2.StartChildWorkflowExecutionDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        domain = attrs.domain or self.domain
+        event_attrs = history_pb2.StartChildWorkflowExecutionInitiatedEventAttributes(
+            domain=domain,
+            workflow_id=attrs.workflow_id,
+            workflow_type=attrs.workflow_type,
+            task_list=attrs.task_list,
+            input=attrs.input,
+            execution_start_to_close_timeout=attrs.execution_start_to_close_timeout,
+            task_start_to_close_timeout=attrs.task_start_to_close_timeout,
+            parent_close_policy=attrs.parent_close_policy,
+            control=attrs.control,
+            decision_task_completed_event_id=completed_id,
+            workflow_id_reuse_policy=attrs.workflow_id_reuse_policy,
+            retry_policy=attrs.retry_policy,
+            cron_schedule=attrs.cron_schedule,
+            header=attrs.header,
+            memo=attrs.memo,
+            search_attributes=attrs.search_attributes,
+        )
+        if not event_attrs.task_list.name:
+            event_attrs.task_list.name = self.task_list
+        initiated = self._add_event(
+            "start_child_workflow_execution_initiated_event_attributes", event_attrs
+        )
+        policy = attrs.parent_close_policy or workflow_pb2.PARENT_CLOSE_POLICY_TERMINATE
+        child_attrs = history_pb2.WorkflowExecutionStartedEventAttributes(
+            workflow_type=attrs.workflow_type,
+            task_list=event_attrs.task_list,
+            execution_start_to_close_timeout=attrs.execution_start_to_close_timeout,
+            task_start_to_close_timeout=(
+                attrs.task_start_to_close_timeout
+                if duration(attrs.task_start_to_close_timeout)
+                else self.attrs.task_start_to_close_timeout
+            ),
+            cron_schedule=attrs.cron_schedule,
+            parent_execution_info=workflow_pb2.ParentExecutionInfo(
+                domain_name=self.domain,
+                workflow_execution=self.execution(),
+                initiated_id=initiated.event_id,
+            ),
+        )
+        copy_set_fields(
+            child_attrs,
+            attrs,
+            "input",
+            "retry_policy",
+            "memo",
+            "search_attributes",
+            "header",
+        )
+
+        def step() -> None:
+            try:
+                child = self.backend.start_workflow(
+                    domain,
+                    attrs.workflow_id,
+                    child_attrs,
+                    attrs.workflow_id_reuse_policy,
+                )
+            except _errors.ServiceError:
+                self._add_event(
+                    "start_child_workflow_execution_failed_event_attributes",
+                    history_pb2.StartChildWorkflowExecutionFailedEventAttributes(
+                        domain=domain,
+                        workflow_id=attrs.workflow_id,
+                        workflow_type=child_attrs.workflow_type,
+                        cause=workflow_pb2.CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_RUNNING,
+                        control=attrs.control,
+                        initiated_event_id=initiated.event_id,
+                        decision_task_completed_event_id=completed_id,
+                    ),
+                )
+                self.schedule_decision()
+                return
+            started = self._add_event(
+                "child_workflow_execution_started_event_attributes",
+                history_pb2.ChildWorkflowExecutionStartedEventAttributes(
+                    domain=domain,
+                    workflow_execution=child.execution(),
+                    workflow_type=child_attrs.workflow_type,
+                    initiated_event_id=initiated.event_id,
+                    header=attrs.header,
+                ),
+            )
+            self.children[initiated.event_id] = PendingChild(
+                info=workflow_pb2.PendingChildExecutionInfo(
+                    domain=domain,
+                    workflow_execution=child.execution(),
+                    workflow_type_name=attrs.workflow_type.name,
+                    initiated_id=initiated.event_id,
+                    parent_close_policy=policy,
+                ),
+                started_event_id=started.event_id,
+            )
+            self.schedule_decision()
+
+        self._maybe_buffer(step)
+
+    def child_closed(
+        self, initiated_event_id: int, close_event: history_pb2.HistoryEvent
+    ) -> None:
+        child = self.children.pop(initiated_event_id, None)
+        if child is None:
+            return
+        kind = close_event.WhichOneof("attributes")
+        close_attrs = getattr(close_event, kind)
+        copied = _CHILD_CLOSE_FIELD.get(kind)
+        # Every workflow close event has a Child-prefixed counterpart.
+        cls = getattr(history_pb2, "Child" + close_attrs.DESCRIPTOR.name)
+        attrs = cls(
+            domain=child.info.domain,
+            workflow_execution=child.info.workflow_execution,
+            workflow_type=WorkflowType(name=child.info.workflow_type_name),
+            initiated_event_id=child.info.initiated_id,
+            started_event_id=child.started_event_id,
+            **({copied: getattr(close_attrs, copied)} if copied else {}),
+        )
+        self._maybe_buffer_event("child_" + kind, attrs)
+
+    def _decide_signal_external_workflow_execution(
+        self,
+        attrs: decision_pb2.SignalExternalWorkflowExecutionDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        domain = attrs.domain or self.domain
+        initiated = self._add_event(
+            "signal_external_workflow_execution_initiated_event_attributes",
+            history_pb2.SignalExternalWorkflowExecutionInitiatedEventAttributes(
+                decision_task_completed_event_id=completed_id,
+                domain=domain,
+                workflow_execution=attrs.workflow_execution,
+                signal_name=attrs.signal_name,
+                input=attrs.input,
+                control=attrs.control,
+                child_workflow_only=attrs.child_workflow_only,
+            ),
+        )
+
+        def step() -> None:
+            target = self.backend.find_run(
+                domain,
+                attrs.workflow_execution.workflow_id,
+                attrs.workflow_execution.run_id,
+            )
+            if target is None or target.closed:
+                cause = (
+                    workflow_pb2.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION
+                    if target is None
+                    else workflow_pb2.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_COMPLETED
+                )
+                self._add_event(
+                    "signal_external_workflow_execution_failed_event_attributes",
+                    history_pb2.SignalExternalWorkflowExecutionFailedEventAttributes(
+                        cause=cause,
+                        decision_task_completed_event_id=completed_id,
+                        domain=domain,
+                        workflow_execution=attrs.workflow_execution,
+                        initiated_event_id=initiated.event_id,
+                        control=attrs.control,
+                    ),
+                )
+            else:
+                target.signal(
+                    attrs.signal_name,
+                    attrs.input if attrs.HasField("input") else None,
+                    identity="",
+                    request_id="",
+                )
+                self._add_event(
+                    "external_workflow_execution_signaled_event_attributes",
+                    history_pb2.ExternalWorkflowExecutionSignaledEventAttributes(
+                        initiated_event_id=initiated.event_id,
+                        domain=domain,
+                        workflow_execution=target.execution(),
+                        control=attrs.control,
+                    ),
+                )
+            self.schedule_decision()
+
+        self._maybe_buffer(step)
+
+    def _decide_request_cancel_external_workflow_execution(
+        self,
+        attrs: decision_pb2.RequestCancelExternalWorkflowExecutionDecisionAttributes,
+        completed_id: int,
+        identity: str,
+    ) -> None:
+        domain = attrs.domain or self.domain
+        initiated = self._add_event(
+            "request_cancel_external_workflow_execution_initiated_event_attributes",
+            history_pb2.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
+                decision_task_completed_event_id=completed_id,
+                domain=domain,
+                workflow_execution=attrs.workflow_execution,
+                control=attrs.control,
+                child_workflow_only=attrs.child_workflow_only,
+            ),
+        )
+
+        def step() -> None:
+            target = self.backend.find_run(
+                domain,
+                attrs.workflow_execution.workflow_id,
+                attrs.workflow_execution.run_id,
+            )
+            if target is None or target.closed:
+                cause = (
+                    workflow_pb2.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNKNOWN_EXTERNAL_WORKFLOW_EXECUTION
+                    if target is None
+                    else workflow_pb2.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_COMPLETED
+                )
+                self._add_event(
+                    "request_cancel_external_workflow_execution_failed_event_attributes",
+                    history_pb2.RequestCancelExternalWorkflowExecutionFailedEventAttributes(
+                        cause=cause,
+                        decision_task_completed_event_id=completed_id,
+                        domain=domain,
+                        workflow_execution=attrs.workflow_execution,
+                        initiated_event_id=initiated.event_id,
+                        control=attrs.control,
+                    ),
+                )
+            else:
+                target.request_cancel(
+                    identity="",
+                    request_id="",
+                    external=workflow_pb2.ExternalExecutionInfo(
+                        workflow_execution=self.execution(),
+                        initiated_id=initiated.event_id,
+                    ),
+                )
+                self._add_event(
+                    "external_workflow_execution_cancel_requested_event_attributes",
+                    history_pb2.ExternalWorkflowExecutionCancelRequestedEventAttributes(
+                        initiated_event_id=initiated.event_id,
+                        domain=domain,
+                        workflow_execution=target.execution(),
+                    ),
+                )
+            self.schedule_decision()
+
+        self._maybe_buffer(step)
+
     # ------------------------------------------------------------------
     # External requests
     # ------------------------------------------------------------------
@@ -1085,7 +1464,12 @@ class Execution:
             signal_attrs(name, payload, identity, request_id),
         )
 
-    def request_cancel(self, identity: str, request_id: str) -> None:
+    def request_cancel(
+        self,
+        identity: str,
+        request_id: str,
+        external: workflow_pb2.ExternalExecutionInfo | None = None,
+    ) -> None:
         if self.cancel_requested:
             return
         self.cancel_requested = True
@@ -1093,6 +1477,9 @@ class Execution:
         attrs = history_pb2.WorkflowExecutionCancelRequestedEventAttributes(
             identity=identity, request_id=request_id
         )
+        if external is not None:
+            attrs.external_execution_info.CopyFrom(external)
+
         self._maybe_buffer_event(
             "workflow_execution_cancel_requested_event_attributes", attrs
         )
@@ -1119,6 +1506,11 @@ class Execution:
 
     def _execution_timed_out(self) -> None:
         self._force_close_decision()
+        # Cadence retries timed out workflows under their retry policy too.
+        if self._retry_workflow(
+            Failure(reason=_TIMEOUT_REASON_PREFIX + "START_TO_CLOSE"), 0
+        ):
+            return
         self._close(
             "workflow_execution_timed_out_event_attributes",
             history_pb2.WorkflowExecutionTimedOutEventAttributes(
@@ -1130,7 +1522,12 @@ class Execution:
     # Close
     # ------------------------------------------------------------------
 
-    def _close(self, attr: str, attrs: Message) -> None:
+    def _close(
+        self,
+        attr: str,
+        attrs: Message,
+        notify_parent: bool = True,
+    ) -> None:
         event = self._add_event(attr, attrs)
         self.info.close_status = _CLOSE_STATUS[attr]
         self.info.close_time.CopyFrom(event.event_time)
@@ -1147,6 +1544,13 @@ class Execution:
         self._buffered.clear()
         # Callers end a decision that isn't in flight before closing the run.
         assert self.decision is None or self.decision_started
+
+        children = list(self.children.values())
+        self.children.clear()
+        for child in children:
+            self.backend.apply_parent_close_policy(child)
+        if notify_parent and self.attrs.HasField("parent_execution_info"):
+            self.backend.notify_parent(self.attrs.parent_execution_info, event)
         self.backend.on_run_closed()
 
     # ------------------------------------------------------------------
@@ -1161,6 +1565,7 @@ class Execution:
                 task_start_to_close_timeout=self.attrs.task_start_to_close_timeout,
             ),
             workflow_execution_info=self.info,
+            pending_children=[c.info for c in self.children.values()],
         )
         response.workflow_execution_info.history_length = len(self.history)
         for activity in self.activities.values():
